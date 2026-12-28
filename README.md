@@ -8,6 +8,8 @@ Lets a remote AI agent on a runner drive **one logged-in tab** inside your real 
 
 **[Download `my-browser-extension.zip` (latest release)](https://github.com/Utkarshchaudhary009/my-browser/releases/latest/download/my-browser-extension.zip)**
 
+![3-step install guide: download and unzip, load unpacked in chrome://extensions, pair once with 6-digit code](docs/install-steps.svg)
+
 ## Fast first-time setup (about 25 seconds)
 
 1. Click the **Download** link above and unzip `my-browser-extension.zip` (it creates one clean `my-browser-extension` folder).
