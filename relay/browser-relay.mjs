@@ -1,0 +1,1306 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import http from "node:http";
+import { pathToFileURL } from "node:url";
+
+const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const DEFAULT_EXT_PORT = 9223;
+const DEFAULT_CDP_PORT = 9222;
+const DEFAULT_AUTH_TIMEOUT_MS = 5000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 30000;
+const DEFAULT_MAX_FRAME_SIZE = 16 * 1024 * 1024;
+const DEFAULT_PRE_AUTH_MAX_FRAME_SIZE = 4096;
+const MAX_UNAUTH_EXT_SOCKETS = 8;
+const MIN_TOKEN_LENGTH = 16;
+
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+function sha256(value) {
+  return createHash("sha256").update(value, "utf8").digest();
+}
+
+export function tokensEqual(provided, expectedDigest) {
+  if (typeof provided !== "string" || provided.length === 0) {
+    return false;
+  }
+  return timingSafeEqual(sha256(provided), expectedDigest);
+}
+
+export function validateToken(token) {
+  if (typeof token !== "string") {
+    throw new Error("BROWSER_RELAY_TOKEN is required (fail-closed).");
+  }
+  if (token.trim().length < MIN_TOKEN_LENGTH || token !== token.trim()) {
+    throw new Error(
+      `BROWSER_RELAY_TOKEN must be at least ${MIN_TOKEN_LENGTH} non-whitespace characters with no leading/trailing spaces.`,
+    );
+  }
+  return token;
+}
+
+export function computeAcceptKey(clientKey) {
+  return createHash("sha1")
+    .update(clientKey + WS_MAGIC_GUID, "utf8")
+    .digest("base64");
+}
+
+export function encodeFrame(opcode, payload = Buffer.alloc(0)) {
+  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+  const len = data.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x80 | opcode;
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, data]);
+}
+
+function encodeClosePayload(code, reason = "") {
+  const reasonBuf = Buffer.from(String(reason), "utf8").subarray(0, 123);
+  const buf = Buffer.allocUnsafe(2 + reasonBuf.length);
+  buf.writeUInt16BE(code, 0);
+  reasonBuf.copy(buf, 2);
+  return buf;
+}
+
+function isLoopbackHostname(hostname) {
+  const lower = hostname.toLowerCase();
+  return lower === "127.0.0.1" || lower === "localhost" || lower === "::1" || lower === "[::1]";
+}
+
+function isAllowedCdpHost(hostHeader) {
+  if (typeof hostHeader !== "string" || hostHeader.trim() === "") {
+    return true;
+  }
+  try {
+    const parsed = new URL(`http://${hostHeader.trim()}`);
+    return isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedCdpOrigin(originHeader) {
+  if (originHeader === undefined || originHeader === "") {
+    return true;
+  }
+  if (typeof originHeader !== "string") {
+    return false;
+  }
+  try {
+    const parsed = new URL(originHeader.trim());
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      isLoopbackHostname(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function createWsConnection(
+  socket,
+  { maxFrameSize = DEFAULT_MAX_FRAME_SIZE, onText, onClose, onPong } = {},
+) {
+  let closed = false;
+  let closeSent = false;
+  let currentMaxFrameSize = maxFrameSize;
+  let bufferChunks = [];
+  let bufferLen = 0;
+  let destroyTimer = null;
+  let fragOpcode = null;
+  let fragParts = [];
+  let fragSize = 0;
+
+  socket.setNoDelay(true);
+
+  const safeWrite = (buf) => {
+    if (!socket.destroyed && socket.writable) {
+      socket.write(buf);
+    }
+  };
+
+  const peekBuffer = (needed) => {
+    if (bufferChunks.length === 0) {
+      return Buffer.alloc(0);
+    }
+    if (bufferChunks[0].length >= needed) {
+      return bufferChunks[0];
+    }
+    const merged = Buffer.concat(bufferChunks, bufferLen);
+    bufferChunks = [merged];
+    return merged;
+  };
+
+  const consumeBuffer = (count) => {
+    bufferLen -= count;
+    let remaining = count;
+    while (remaining > 0 && bufferChunks.length > 0) {
+      const head = bufferChunks[0];
+      if (head.length <= remaining) {
+        remaining -= head.length;
+        bufferChunks.shift();
+      } else {
+        bufferChunks[0] = head.subarray(remaining);
+        remaining = 0;
+      }
+    }
+  };
+
+  const clearDestroyTimer = () => {
+    if (destroyTimer !== null) {
+      clearTimeout(destroyTimer);
+      destroyTimer = null;
+    }
+  };
+
+  const scheduleDestroy = () => {
+    if (destroyTimer !== null || socket.destroyed) {
+      return;
+    }
+    destroyTimer = setTimeout(() => {
+      destroyTimer = null;
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+    }, 500);
+    destroyTimer.unref?.();
+  };
+
+  const finishClose = (code = 1006, reason = "") => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    clearDestroyTimer();
+    bufferChunks = [];
+    bufferLen = 0;
+    fragParts = [];
+    fragSize = 0;
+    if (onClose) {
+      onClose(code, reason);
+    }
+  };
+
+  const sendClose = (code = 1000, reason = "") => {
+    if (closeSent || socket.destroyed) {
+      return;
+    }
+    closeSent = true;
+    safeWrite(encodeFrame(0x08, encodeClosePayload(code, reason)));
+    socket.end();
+    scheduleDestroy();
+  };
+
+  const fail = (code, reason) => {
+    sendClose(code, reason);
+    finishClose(code, reason);
+  };
+
+  const sendText = (text) => {
+    if (closed || closeSent || socket.destroyed) {
+      return false;
+    }
+    safeWrite(encodeFrame(0x01, Buffer.from(text, "utf8")));
+    return true;
+  };
+
+  const sendJson = (obj) => sendText(JSON.stringify(obj));
+
+  const sendPing = (payload = Buffer.alloc(0)) => {
+    if (closed || closeSent || socket.destroyed) {
+      return false;
+    }
+    safeWrite(encodeFrame(0x09, payload));
+    return true;
+  };
+
+  const handleDataMessage = (opcode, payload) => {
+    if (opcode === 0x01) {
+      let text;
+      try {
+        text = utf8Decoder.decode(payload);
+      } catch {
+        fail(1007, "Invalid UTF-8 payload");
+        return;
+      }
+      if (onText) {
+        onText(text);
+      }
+    }
+  };
+
+  const processBuffer = () => {
+    while (!closed && bufferLen >= 2) {
+      const head2 = peekBuffer(2);
+      const b0 = head2[0];
+      const b1 = head2[1];
+      const fin = (b0 & 0x80) !== 0;
+      const rsv = b0 & 0x70;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let payloadLen = b1 & 0x7f;
+      let offset = 2;
+
+      if (rsv !== 0) {
+        fail(1002, "Unexpected RSV bits");
+        return;
+      }
+      if (!masked) {
+        fail(1002, "Client frames must be masked");
+        return;
+      }
+
+      if (payloadLen === 126) {
+        if (bufferLen < 4) {
+          return;
+        }
+        payloadLen = peekBuffer(4).readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (bufferLen < 10) {
+          return;
+        }
+        const bigLen = peekBuffer(10).readBigUInt64BE(2);
+        if (bigLen > BigInt(currentMaxFrameSize)) {
+          fail(1009, "Frame exceeds maximum size");
+          return;
+        }
+        payloadLen = Number(bigLen);
+        offset = 10;
+      }
+
+      if (payloadLen > currentMaxFrameSize) {
+        fail(1009, "Frame exceeds maximum size");
+        return;
+      }
+
+      const isControl = opcode >= 0x08;
+      if (isControl && (!fin || payloadLen > 125)) {
+        fail(1002, "Invalid control frame");
+        return;
+      }
+
+      const frameTotal = offset + 4 + payloadLen;
+      if (bufferLen < frameTotal) {
+        return;
+      }
+
+      const frameBuf = peekBuffer(frameTotal);
+      const maskStart = offset;
+      const dataStart = offset + 4;
+      const payload = Buffer.allocUnsafe(payloadLen);
+      for (let i = 0; i < payloadLen; i++) {
+        payload[i] = frameBuf[dataStart + i] ^ frameBuf[maskStart + (i & 3)];
+      }
+      consumeBuffer(frameTotal);
+
+      if (opcode === 0x08) {
+        if (payload.length === 1) {
+          fail(1002, "Invalid close frame payload");
+          return;
+        }
+        let code = 1005;
+        let reason = "";
+        if (payload.length >= 2) {
+          code = payload.readUInt16BE(0);
+          try {
+            reason = utf8Decoder.decode(payload.subarray(2));
+          } catch {
+            fail(1007, "Invalid UTF-8 in close reason");
+            return;
+          }
+        }
+        if (!closeSent) {
+          sendClose(code === 1005 ? 1000 : code, reason);
+        }
+        finishClose(code, reason);
+        return;
+      }
+      if (opcode === 0x09) {
+        if (!closeSent && !socket.destroyed) {
+          safeWrite(encodeFrame(0x0a, payload));
+        }
+        continue;
+      }
+      if (opcode === 0x0a) {
+        if (onPong) {
+          onPong(payload);
+        }
+        continue;
+      }
+
+      if (opcode === 0x00) {
+        if (fragOpcode === null) {
+          fail(1002, "Unexpected continuation frame");
+          return;
+        }
+        fragSize += payload.length;
+        if (fragSize > currentMaxFrameSize) {
+          fail(1009, "Fragmented message exceeds maximum size");
+          return;
+        }
+        fragParts.push(payload);
+        if (fin) {
+          const full = Buffer.concat(fragParts, fragSize);
+          const msgOpcode = fragOpcode;
+          fragOpcode = null;
+          fragParts = [];
+          fragSize = 0;
+          handleDataMessage(msgOpcode, full);
+        }
+        continue;
+      }
+
+      if (opcode === 0x01 || opcode === 0x02) {
+        if (fragOpcode !== null) {
+          fail(1002, "Expected continuation frame");
+          return;
+        }
+        if (fin) {
+          handleDataMessage(opcode, payload);
+        } else {
+          fragOpcode = opcode;
+          fragParts = [payload];
+          fragSize = payload.length;
+        }
+        continue;
+      }
+
+      fail(1002, "Unsupported opcode");
+      return;
+    }
+  };
+
+  socket.on("data", (chunk) => {
+    if (closed) {
+      return;
+    }
+    bufferChunks.push(chunk);
+    bufferLen += chunk.length;
+    processBuffer();
+  });
+
+  socket.on("end", () => {
+    if (!closeSent && !socket.destroyed) {
+      socket.end();
+    }
+    finishClose(1006, "eof");
+  });
+  socket.on("close", () => finishClose(1006, ""));
+  socket.on("error", () => {
+    socket.destroy();
+    finishClose(1006, "socket_error");
+  });
+
+  return {
+    sendText,
+    sendJson,
+    sendPing,
+    setMaxFrameSize: (limit) => {
+      currentMaxFrameSize = limit;
+    },
+    close: (code = 1000, reason = "") => {
+      sendClose(code, reason);
+      finishClose(code, reason);
+    },
+    destroy: () => {
+      socket.destroy();
+      finishClose(1006, "destroyed");
+    },
+    isOpen: () => !closed && !closeSent && !socket.destroyed,
+  };
+}
+
+function rejectUpgrade(socket, statusCode, message) {
+  if (!socket.destroyed && socket.writable) {
+    socket.write(
+      `HTTP/1.1 ${statusCode} ${message}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(message)}\r\n\r\n${message}`,
+    );
+  }
+  socket.destroy();
+}
+
+function acceptUpgrade(req, socket, head, wsOptions) {
+  if (req.method !== "GET") {
+    rejectUpgrade(socket, 405, "Method Not Allowed");
+    return null;
+  }
+  const upgrade = String(req.headers.upgrade ?? "").toLowerCase();
+  const connection = String(req.headers.connection ?? "")
+    .toLowerCase()
+    .split(",")
+    .map((s) => s.trim());
+  const version = String(req.headers["sec-websocket-version"] ?? "");
+  const key = String(req.headers["sec-websocket-key"] ?? "").trim();
+
+  if (
+    upgrade !== "websocket" ||
+    !connection.includes("upgrade") ||
+    version !== "13" ||
+    key.length === 0
+  ) {
+    rejectUpgrade(socket, 400, "Bad Request");
+    return null;
+  }
+
+  const accept = computeAcceptKey(key);
+  socket.write(
+    [
+      "HTTP/1.1 101 Switching Protocols",
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Accept: ${accept}`,
+      "\r\n",
+    ].join("\r\n"),
+  );
+
+  const conn = createWsConnection(socket, wsOptions);
+  if (head && head.length > 0) {
+    socket.emit("data", head);
+  }
+  return conn;
+}
+
+function sendJsonHttp(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+function buildTargetInfo(tab, attached) {
+  return {
+    targetId: tab.targetId,
+    type: "page",
+    title: tab.title,
+    url: tab.url,
+    attached,
+    canAccessOpener: false,
+  };
+}
+
+function jsonRpcError(id, code, message, sessionId) {
+  const msg = { id, error: { code, message } };
+  if (sessionId !== undefined) {
+    msg.sessionId = sessionId;
+  }
+  return msg;
+}
+
+function jsonRpcResult(id, result, sessionId) {
+  const msg = { id, result };
+  if (sessionId !== undefined) {
+    msg.sessionId = sessionId;
+  }
+  return msg;
+}
+
+export async function startRelayServer(options = {}) {
+  const token = validateToken(
+    options.token ?? process.env.BROWSER_RELAY_TOKEN,
+  );
+  const expectedDigest = sha256(token);
+  const extPort = Number(
+    options.extPort ?? process.env.RELAY_EXT_PORT ?? DEFAULT_EXT_PORT,
+  );
+  const cdpPort = Number(
+    options.cdpPort ?? process.env.RELAY_CDP_PORT ?? DEFAULT_CDP_PORT,
+  );
+  const authTimeoutMs = Number(
+    options.authTimeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS,
+  );
+  const commandTimeoutMs = Number(
+    options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+  );
+  const maxFrameSize = Number(options.maxFrameSize ?? DEFAULT_MAX_FRAME_SIZE);
+  const preAuthMaxFrameSize = Math.min(
+    maxFrameSize,
+    DEFAULT_PRE_AUTH_MAX_FRAME_SIZE,
+  );
+  const log = options.log ?? ((line) => process.stdout.write(`${line}\n`));
+
+  let activeExt = null;
+  let activeTab = null;
+  let unauthExtCount = 0;
+  let nextRelayCmdId = 1;
+  let nextSessionSeq = 1;
+  const pendingCommands = new Map();
+  const cdpClients = new Set();
+
+  const rejectAllPending = (message) => {
+    for (const [relayId, entry] of pendingCommands.entries()) {
+      clearTimeout(entry.timer);
+      pendingCommands.delete(relayId);
+      if (entry.client.ws.isOpen()) {
+        entry.client.ws.sendJson(
+          jsonRpcError(entry.id, -32000, message, entry.sessionId),
+        );
+      }
+    }
+  };
+
+  const notifyTabAttached = (tab) => {
+    for (const client of cdpClients) {
+      if (client.mode !== "browser" || !client.ws.isOpen()) {
+        continue;
+      }
+      if (client.discoverTargets) {
+        client.ws.sendJson({
+          method: "Target.targetCreated",
+          params: {
+            targetInfo: buildTargetInfo(
+              tab,
+              hasSessionForTarget(client, tab.targetId),
+            ),
+          },
+        });
+      }
+      if (client.autoAttach && !hasSessionForTarget(client, tab.targetId)) {
+        const sessionId = attachClientToTarget(client, tab.targetId);
+        client.ws.sendJson({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId,
+            targetInfo: buildTargetInfo(tab, true),
+            waitingForDebugger: false,
+          },
+        });
+      }
+    }
+  };
+
+  const notifyTabDetached = (tab, reason = "detached") => {
+    if (!tab) {
+      return;
+    }
+    for (const client of cdpClients) {
+      if (!client.ws.isOpen()) {
+        continue;
+      }
+      if (client.mode === "browser") {
+        for (const [sessionId, targetId] of client.sessions.entries()) {
+          if (targetId === tab.targetId) {
+            client.sessions.delete(sessionId);
+            client.ws.sendJson({
+              method: "Target.detachedFromTarget",
+              params: { sessionId, targetId },
+            });
+          }
+        }
+        if (client.discoverTargets) {
+          client.ws.sendJson({
+            method: "Target.targetDestroyed",
+            params: { targetId: tab.targetId },
+          });
+        }
+      } else if (client.targetId === tab.targetId) {
+        client.ws.sendJson({
+          method: "Inspector.detached",
+          params: { reason },
+        });
+      }
+    }
+  };
+
+  const hasSessionForTarget = (client, targetId) => {
+    for (const tid of client.sessions.values()) {
+      if (tid === targetId) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const attachClientToTarget = (client, targetId) => {
+    const sessionId = `session-${nextSessionSeq++}`;
+    client.sessions.set(sessionId, targetId);
+    return sessionId;
+  };
+
+  const clearActiveTab = (reason) => {
+    const prev = activeTab;
+    activeTab = null;
+    rejectAllPending(reason);
+    notifyTabDetached(prev, reason);
+  };
+
+  const extServer = http.createServer((req, res) => {
+    let pathname = "/";
+    try {
+      pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    } catch {
+      sendJsonHttp(res, 400, { ok: false, error: "bad_request" });
+      return;
+    }
+    if (req.method === "GET" && pathname === "/healthz") {
+      sendJsonHttp(res, 200, { ok: true, connected: activeExt !== null });
+      return;
+    }
+    sendJsonHttp(res, 404, { ok: false, error: "not_found" });
+  });
+
+  extServer.on("upgrade", (req, socket, head) => {
+    let pathname = "/";
+    try {
+      pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    } catch {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+    if (pathname !== "/ext") {
+      rejectUpgrade(socket, 404, "Not Found");
+      return;
+    }
+    if (unauthExtCount >= MAX_UNAUTH_EXT_SOCKETS) {
+      rejectUpgrade(socket, 503, "Too Many Pending Connections");
+      return;
+    }
+
+    let authed = false;
+    let countedUnauth = true;
+    unauthExtCount += 1;
+    const releaseUnauth = () => {
+      if (countedUnauth) {
+        countedUnauth = false;
+        unauthExtCount = Math.max(0, unauthExtCount - 1);
+      }
+    };
+    let conn = null;
+    const authTimer = setTimeout(() => {
+      if (!authed && conn) {
+        conn.close(4001, "Authentication timeout");
+      }
+    }, authTimeoutMs);
+
+    const handleAuthedMessage = (msg) => {
+      if (!msg || typeof msg !== "object") {
+        return;
+      }
+      if (msg.type === "ping") {
+        conn.sendJson({ type: "pong" });
+        return;
+      }
+      if (msg.type === "tab") {
+        const tabId = msg.tabId;
+        if (typeof tabId !== "number" && typeof tabId !== "string") {
+          return;
+        }
+        const targetId =
+          typeof msg.targetId === "string" && msg.targetId.trim()
+            ? msg.targetId.trim()
+            : `tab-${tabId}`;
+        const prevTargetId = activeTab?.targetId ?? null;
+        const isNewTab = prevTargetId !== targetId;
+        if (prevTargetId && isNewTab) {
+          clearActiveTab("Tab switched");
+        }
+        activeTab = {
+          tabId,
+          targetId,
+          title: typeof msg.title === "string" ? msg.title : "",
+          url: typeof msg.url === "string" ? msg.url : "",
+        };
+        if (isNewTab) {
+          notifyTabAttached(activeTab);
+        } else {
+          for (const client of cdpClients) {
+            if (
+              client.mode === "browser" &&
+              client.discoverTargets &&
+              client.ws.isOpen()
+            ) {
+              client.ws.sendJson({
+                method: "Target.targetInfoChanged",
+                params: {
+                  targetInfo: buildTargetInfo(
+                    activeTab,
+                    hasSessionForTarget(client, activeTab.targetId),
+                  ),
+                },
+              });
+            }
+          }
+        }
+        return;
+      }
+      if (msg.type === "detached") {
+        clearActiveTab(
+          typeof msg.reason === "string" ? msg.reason : "Tab detached",
+        );
+        return;
+      }
+      if (msg.type === "cdp_result") {
+        const entry = pendingCommands.get(msg.id);
+        if (!entry) {
+          return;
+        }
+        clearTimeout(entry.timer);
+        pendingCommands.delete(msg.id);
+        if (!entry.client.ws.isOpen()) {
+          return;
+        }
+        if (msg.error) {
+          entry.client.ws.sendJson(
+            jsonRpcError(
+              entry.id,
+              typeof msg.error.code === "number" ? msg.error.code : -32000,
+              typeof msg.error.message === "string"
+                ? msg.error.message
+                : "CDP command failed",
+              entry.sessionId,
+            ),
+          );
+        } else {
+          entry.client.ws.sendJson(
+            jsonRpcResult(entry.id, msg.result ?? {}, entry.sessionId),
+          );
+        }
+        return;
+      }
+      if (msg.type === "cdp_event" && typeof msg.method === "string") {
+        if (!activeTab) {
+          return;
+        }
+        const params = msg.params ?? {};
+        for (const client of cdpClients) {
+          if (!client.ws.isOpen()) {
+            continue;
+          }
+          if (client.mode === "page") {
+            if (client.targetId === activeTab.targetId) {
+              client.ws.sendJson({ method: msg.method, params });
+            }
+          } else {
+            for (const [sessionId, targetId] of client.sessions.entries()) {
+              if (targetId === activeTab.targetId) {
+                client.ws.sendJson({ sessionId, method: msg.method, params });
+              }
+            }
+          }
+        }
+      }
+    };
+
+    conn = acceptUpgrade(req, socket, head, {
+      maxFrameSize: preAuthMaxFrameSize,
+      onText: (text) => {
+        let msg;
+        try {
+          msg = JSON.parse(text);
+        } catch {
+          if (!authed) {
+            clearTimeout(authTimer);
+            conn.close(4001, "Invalid auth frame");
+          }
+          return;
+        }
+
+        if (!authed) {
+          clearTimeout(authTimer);
+          if (
+            !msg ||
+            msg.type !== "auth" ||
+            !tokensEqual(msg.token, expectedDigest)
+          ) {
+            conn.close(4001, "Unauthorized");
+            return;
+          }
+          authed = true;
+          releaseUnauth();
+          conn.setMaxFrameSize(maxFrameSize);
+          if (activeExt && activeExt !== conn) {
+            const stale = activeExt;
+            activeExt = null;
+            clearActiveTab("Replaced by new extension connection");
+            stale.close(4000, "Replaced by new connection");
+          }
+          activeExt = conn;
+          conn.sendJson({ type: "auth_ok" });
+          log("[my-browser] extension authenticated");
+          return;
+        }
+
+        handleAuthedMessage(msg);
+      },
+      onClose: () => {
+        clearTimeout(authTimer);
+        releaseUnauth();
+        if (activeExt === conn) {
+          activeExt = null;
+          clearActiveTab("Browser extension disconnected");
+          log("[my-browser] extension disconnected");
+        }
+      },
+    });
+    if (!conn) {
+      clearTimeout(authTimer);
+      releaseUnauth();
+    }
+  });
+
+  const handleCdpCommand = (client, msg) => {
+    if (!msg || typeof msg !== "object") {
+      return;
+    }
+    const { id, method, sessionId } = msg;
+    const params =
+      msg.params && typeof msg.params === "object" ? msg.params : {};
+    if (typeof method !== "string" || id === undefined) {
+      return;
+    }
+
+    if (method === "Browser.getVersion") {
+      client.ws.sendJson(
+        jsonRpcResult(
+          id,
+          {
+            protocolVersion: "1.3",
+            product: "Chrome/Relay",
+            revision: "0",
+            userAgent: "MyBrowserRelay/1.0",
+            jsVersion: "",
+          },
+          sessionId,
+        ),
+      );
+      return;
+    }
+
+    if (method === "Browser.close") {
+      client.ws.sendJson(jsonRpcResult(id, {}, sessionId));
+      return;
+    }
+
+    if (method === "Target.getTargets") {
+      const targetInfos = activeTab
+        ? [
+            buildTargetInfo(
+              activeTab,
+              client.mode === "page" ||
+                hasSessionForTarget(client, activeTab.targetId),
+            ),
+          ]
+        : [];
+      client.ws.sendJson(jsonRpcResult(id, { targetInfos }, sessionId));
+      return;
+    }
+
+    if (method === "Target.getTargetInfo") {
+      const requestedId = params.targetId;
+      if (!activeTab || (requestedId && requestedId !== activeTab.targetId)) {
+        client.ws.sendJson(
+          jsonRpcError(id, -32000, "Target not found.", sessionId),
+        );
+        return;
+      }
+      client.ws.sendJson(
+        jsonRpcResult(
+          id,
+          {
+            targetInfo: buildTargetInfo(
+              activeTab,
+              client.mode === "page" ||
+                hasSessionForTarget(client, activeTab.targetId),
+            ),
+          },
+          sessionId,
+        ),
+      );
+      return;
+    }
+
+    if (method === "Target.setDiscoverTargets") {
+      client.discoverTargets = Boolean(params.discover);
+      client.ws.sendJson(jsonRpcResult(id, {}, sessionId));
+      if (client.discoverTargets && activeTab) {
+        client.ws.sendJson({
+          method: "Target.targetCreated",
+          params: {
+            targetInfo: buildTargetInfo(
+              activeTab,
+              hasSessionForTarget(client, activeTab.targetId),
+            ),
+          },
+        });
+      }
+      return;
+    }
+
+    if (method === "Target.setAutoAttach") {
+      client.autoAttach = Boolean(params.autoAttach);
+      client.ws.sendJson(jsonRpcResult(id, {}, sessionId));
+      if (
+        client.autoAttach &&
+        client.mode === "browser" &&
+        activeTab &&
+        !hasSessionForTarget(client, activeTab.targetId)
+      ) {
+        const newSessionId = attachClientToTarget(client, activeTab.targetId);
+        client.ws.sendJson({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: newSessionId,
+            targetInfo: buildTargetInfo(activeTab, true),
+            waitingForDebugger: false,
+          },
+        });
+      }
+      return;
+    }
+
+    if (method === "Target.attachToTarget") {
+      if (!activeTab || params.targetId !== activeTab.targetId) {
+        client.ws.sendJson(
+          jsonRpcError(id, -32000, "No matching attached target.", sessionId),
+        );
+        return;
+      }
+      const newSessionId = attachClientToTarget(client, activeTab.targetId);
+      client.ws.sendJson({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: newSessionId,
+          targetInfo: buildTargetInfo(activeTab, true),
+          waitingForDebugger: false,
+        },
+      });
+      client.ws.sendJson(
+        jsonRpcResult(id, { sessionId: newSessionId }, sessionId),
+      );
+      return;
+    }
+
+    if (method === "Target.detachFromTarget") {
+      const targetSession = params.sessionId ?? sessionId;
+      if (targetSession && client.sessions.has(targetSession)) {
+        const targetId = client.sessions.get(targetSession);
+        client.sessions.delete(targetSession);
+        client.ws.sendJson({
+          method: "Target.detachedFromTarget",
+          params: { sessionId: targetSession, targetId },
+        });
+      }
+      client.ws.sendJson(jsonRpcResult(id, {}, sessionId));
+      return;
+    }
+
+    if (method === "Target.createTarget") {
+      client.ws.sendJson(
+        jsonRpcError(
+          id,
+          -32000,
+          "Single-tab relay mode: Target.createTarget is not supported. Share a tab from the My Browser extension.",
+          sessionId,
+        ),
+      );
+      return;
+    }
+
+    if (method === "Target.closeTarget") {
+      client.ws.sendJson(
+        jsonRpcError(
+          id,
+          -32000,
+          "Single-tab relay mode: Target.closeTarget is not supported.",
+          sessionId,
+        ),
+      );
+      return;
+    }
+
+    if (method === "Target.activateTarget") {
+      if (!activeTab || params.targetId !== activeTab.targetId) {
+        client.ws.sendJson(
+          jsonRpcError(id, -32000, "No matching attached target.", sessionId),
+        );
+        return;
+      }
+      client.ws.sendJson(jsonRpcResult(id, {}, sessionId));
+      return;
+    }
+
+    if (
+      client.mode === "browser" &&
+      sessionId !== undefined &&
+      !client.sessions.has(sessionId)
+    ) {
+      client.ws.sendJson(
+        jsonRpcError(id, -32001, "Session with given id not found.", sessionId),
+      );
+      return;
+    }
+
+    if (!activeExt || !activeExt.isOpen() || !activeTab) {
+      client.ws.sendJson(
+        jsonRpcError(
+          id,
+          -32000,
+          "No browser tab is currently connected to the relay.",
+          sessionId,
+        ),
+      );
+      return;
+    }
+
+    const relayId = nextRelayCmdId++;
+    const timer = setTimeout(() => {
+      const entry = pendingCommands.get(relayId);
+      if (!entry) {
+        return;
+      }
+      pendingCommands.delete(relayId);
+      if (entry.client.ws.isOpen()) {
+        entry.client.ws.sendJson(
+          jsonRpcError(
+            entry.id,
+            -32000,
+            `CDP command timed out after ${commandTimeoutMs}ms: ${method}`,
+            entry.sessionId,
+          ),
+        );
+      }
+    }, commandTimeoutMs);
+
+    pendingCommands.set(relayId, { client, id, sessionId, timer });
+    const sent = activeExt.sendJson({
+      type: "cdp_command",
+      id: relayId,
+      method,
+      params,
+    });
+    if (!sent) {
+      clearTimeout(timer);
+      pendingCommands.delete(relayId);
+      client.ws.sendJson(
+        jsonRpcError(
+          id,
+          -32000,
+          "Browser extension connection is not writable.",
+          sessionId,
+        ),
+      );
+    }
+  };
+
+  const cdpServer = http.createServer((req, res) => {
+    if (!isAllowedCdpHost(req.headers.host)) {
+      sendJsonHttp(res, 403, { error: "forbidden_host" });
+      return;
+    }
+    let pathname = "/";
+    try {
+      pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    } catch {
+      sendJsonHttp(res, 400, { error: "bad_request" });
+      return;
+    }
+    const actualPort = cdpServer.address()?.port ?? cdpPort;
+
+    if (req.method === "GET" && pathname === "/json/version") {
+      sendJsonHttp(res, 200, {
+        Browser: "Chrome/Relay",
+        "Protocol-Version": "1.3",
+        "User-Agent": "MyBrowserRelay/1.0",
+        webSocketDebuggerUrl: `ws://127.0.0.1:${actualPort}/devtools/browser/relay`,
+      });
+      return;
+    }
+
+    if (
+      req.method === "GET" &&
+      (pathname === "/json/list" || pathname === "/json")
+    ) {
+      if (!activeTab) {
+        sendJsonHttp(res, 200, []);
+        return;
+      }
+      sendJsonHttp(res, 200, [
+        {
+          description: "",
+          devtoolsFrontendUrl: "",
+          id: activeTab.targetId,
+          targetId: activeTab.targetId,
+          title: activeTab.title,
+          type: "page",
+          url: activeTab.url,
+          webSocketDebuggerUrl: `ws://127.0.0.1:${actualPort}/devtools/page/${encodeURIComponent(activeTab.targetId)}`,
+        },
+      ]);
+      return;
+    }
+
+    sendJsonHttp(res, 404, { error: "not_found" });
+  });
+
+  cdpServer.on("upgrade", (req, socket, head) => {
+    if (!isAllowedCdpHost(req.headers.host)) {
+      rejectUpgrade(socket, 403, "Forbidden Host");
+      return;
+    }
+    if (!isAllowedCdpOrigin(req.headers.origin)) {
+      rejectUpgrade(socket, 403, "Forbidden Origin");
+      return;
+    }
+    let pathname = "/";
+    try {
+      pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    } catch {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
+
+    let mode = null;
+    let targetId = null;
+    if (pathname === "/devtools/browser/relay") {
+      mode = "browser";
+    } else if (pathname.startsWith("/devtools/page/")) {
+      let requested;
+      try {
+        requested = decodeURIComponent(
+          pathname.slice("/devtools/page/".length),
+        );
+      } catch {
+        rejectUpgrade(socket, 400, "Bad Request");
+        return;
+      }
+      if (!activeTab || requested !== activeTab.targetId) {
+        rejectUpgrade(socket, 404, "Not Found");
+        return;
+      }
+      mode = "page";
+      targetId = requested;
+    } else {
+      rejectUpgrade(socket, 404, "Not Found");
+      return;
+    }
+
+    const client = {
+      mode,
+      targetId,
+      discoverTargets: false,
+      autoAttach: false,
+      sessions: new Map(),
+      ws: null,
+    };
+
+    const conn = acceptUpgrade(req, socket, head, {
+      maxFrameSize,
+      onText: (text) => {
+        let msg;
+        try {
+          msg = JSON.parse(text);
+        } catch {
+          return;
+        }
+        handleCdpCommand(client, msg);
+      },
+      onClose: () => {
+        cdpClients.delete(client);
+        for (const [relayId, entry] of pendingCommands.entries()) {
+          if (entry.client === client) {
+            clearTimeout(entry.timer);
+            pendingCommands.delete(relayId);
+          }
+        }
+      },
+    });
+    if (conn) {
+      client.ws = conn;
+      cdpClients.add(client);
+    }
+  });
+
+  await Promise.all([
+    new Promise((resolve, reject) => {
+      extServer.once("error", reject);
+      extServer.listen(extPort, "127.0.0.1", () => {
+        extServer.off("error", reject);
+        resolve();
+      });
+    }),
+    new Promise((resolve, reject) => {
+      cdpServer.once("error", reject);
+      cdpServer.listen(cdpPort, "127.0.0.1", () => {
+        cdpServer.off("error", reject);
+        resolve();
+      });
+    }),
+  ]);
+
+  const resolvedExtPort = extServer.address().port;
+  const resolvedCdpPort = cdpServer.address().port;
+
+  let closing = false;
+  const close = async () => {
+    if (closing) {
+      return;
+    }
+    closing = true;
+    clearActiveTab("Relay shutting down");
+    if (activeExt) {
+      activeExt.close(1001, "Server shutting down");
+      activeExt = null;
+    }
+    for (const client of cdpClients) {
+      client.ws.close(1001, "Server shutting down");
+    }
+    cdpClients.clear();
+    await Promise.all([
+      new Promise((resolve) => {
+        extServer.close(() => resolve());
+        extServer.closeAllConnections?.();
+      }),
+      new Promise((resolve) => {
+        cdpServer.close(() => resolve());
+        cdpServer.closeAllConnections?.();
+      }),
+    ]);
+  };
+
+  return {
+    extPort: resolvedExtPort,
+    cdpPort: resolvedCdpPort,
+    close,
+  };
+}
+
+const isMain =
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMain) {
+  let server;
+  try {
+    server = await startRelayServer();
+    process.stdout.write(
+      `[my-browser] listening ext=127.0.0.1:${server.extPort} cdp=127.0.0.1:${server.cdpPort}\n`,
+    );
+  } catch (err) {
+    process.stderr.write(
+      `[my-browser] startup failed: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+    process.exit(1);
+  }
+
+  const shutdown = async (signal) => {
+    process.stdout.write(`[my-browser] received ${signal}, shutting down\n`);
+    await server.close();
+    process.exit(0);
+  };
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+}
