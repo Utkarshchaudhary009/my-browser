@@ -7,13 +7,14 @@ Self-hosted Chrome Extension (`extension/`) to CDP WebSocket relay (`relay/brows
 - Verify: `node --test relay/browser-relay.test.mjs`, `node --check extension/background.js`, `node --check extension/options.js`, `bash -n scripts/start-relay.sh`.
 
 ## Key Pointers
-- `relay/browser-relay.mjs` exposes `:9223` (`/ext` + `/healthz`) for `cloudflared` and `:9222` strictly on `127.0.0.1` for local CDP callers.
+- `relay/browser-relay.mjs` exposes `:9223` (`/ext`, `/pair/exchange`, `/healthz`) for `cloudflared` and `:9222` strictly on `127.0.0.1` for local CDP callers, `/rooms`, `/pair/create`, and `/pair/revoke`.
 - `extension/` is MV3 with minimal permissions (`debugger`, `activeTab`, `storage`, `alarms`); keep `host_permissions` pinned to `tubelens-neon.vercel.app` and `*.trycloudflare.com`.
-- `scripts/start-relay.sh` is the fail-open GitHub Actions launcher; `Utkarshchaudhary009/tubelens` `.github/workflows/remote-t3.yml` pins a commit SHA via `MY_BROWSER_REF` (bump that SHA when changing `relay/` or `scripts/`).
+- `scripts/start-relay.sh` is the fail-open GitHub Actions launcher (supports `BROWSER_RELAY_TOKEN` or `RELAY_PAIR_MODE=1`); `Utkarshchaudhary009/tubelens` `.github/workflows/remote-t3.yml` pins a commit SHA via `MY_BROWSER_REF` (bump that SHA when changing `relay/` or `scripts/`).
+- `.github/workflows/release.yml` packages `extension/` into `my-browser-extension.zip` on `v*` tags for direct download from `README.md`.
 
 ## Hard Guardrails
-- `BROWSER_RELAY_TOKEN` is fail-closed (>=16 chars, no leading/trailing spaces). Send only in the first WebSocket frame (`{ type: "auth", token }`), never in URL query strings, logs, or the public TubeLens `my-browser` tunnel slot.
-- Never bind `:9222` to a non-loopback interface or remove loopback `Host`/`Origin` checks.
+- Relay refuses to start unless `BROWSER_RELAY_TOKEN` (>=16 chars, no leading/trailing spaces) or `--pair`/`RELAY_PAIR_MODE=1` is set. Send auth tokens only in the first WebSocket frame (`{ type: "auth", token }`), never in URL query strings, logs, or the public TubeLens `my-browser` tunnel slot.
+- Never bind `:9222` to a non-loopback interface, expose `/pair/create`/`/pair/revoke`/`/rooms` on `:9223`, or remove loopback `Host`/`Origin` checks.
 - Keep `socket.on("end")` cleanup on upgraded HTTP sockets (`allowHalfOpen` leaves raw TCP disconnects open otherwise).
 - Never commit `.env` files or real tokens.
 

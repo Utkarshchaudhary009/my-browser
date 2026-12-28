@@ -160,23 +160,36 @@ async function connectTab(tab) {
   connectingTabId = tab.id;
   setBadge("...", "#d97706", "My Browser — Connecting...");
 
-  const stored = await chrome.storage.local.get(["discoveryUrl", "token"]);
+  const stored = await chrome.storage.local.get([
+    "discoveryUrl",
+    "directRelayUrl",
+    "token",
+  ]);
   if (mySeq !== connectSeq) {
     return;
   }
 
   const discoveryUrl = stored.discoveryUrl || DEFAULT_DISCOVERY_URL;
+  const directRelayUrl = stored.directRelayUrl || "";
   const token = stored.token || "";
   if (token.trim().length < MIN_TOKEN_LENGTH || token !== token.trim()) {
     connectingTabId = null;
-    setBadge("!", "#dc2626", "My Browser — Set relay token in Options");
+    setBadge("!", "#dc2626", "My Browser — Pair in Options first");
     void chrome.runtime.openOptionsPage();
     return;
   }
 
   let wsUrl;
   try {
-    wsUrl = await fetchRelayWsUrl(discoveryUrl);
+    if (directRelayUrl) {
+      const normalized = directRelayUrl.trim().replace(/\/+$/, "");
+      if (!isValidTunnelHost(normalized)) {
+        throw new Error("Saved relay URL is not a valid trycloudflare host");
+      }
+      wsUrl = `wss://${new URL(normalized).host}/ext`;
+    } else {
+      wsUrl = await fetchRelayWsUrl(discoveryUrl);
+    }
   } catch (err) {
     if (mySeq !== connectSeq) {
       return;
@@ -247,10 +260,14 @@ async function connectTab(tab) {
         title: activeTabInfo.title,
         url: activeTabInfo.url,
       });
+      const roomLabel =
+        typeof msg.room === "string" && msg.room && msg.room !== "default"
+          ? ` (room: ${msg.room}, click to stop)`
+          : " (click to stop)";
       setBadge(
         "ON",
         "#16a34a",
-        "My Browser — Sharing this tab (click to stop)",
+        `My Browser — Sharing this tab${roomLabel}`,
       );
       return;
     }
@@ -303,6 +320,14 @@ async function connectTab(tab) {
     }
     if (event.code === 4000) {
       void disconnect("replaced_by_other_tab");
+      return;
+    }
+    if (event.code === 4001) {
+      void disconnect("session_revoked", {
+        text: "!",
+        color: "#dc2626",
+        title: "My Browser — Session revoked (re-pair in Options)",
+      });
       return;
     }
     void disconnect("ws_closed", {
@@ -376,6 +401,17 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEPALIVE_ALARM && activeSocket) {
     sendJson({ type: "ping" });
+  }
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") {
+    return;
+  }
+  if (changes.token || changes.room || changes.directRelayUrl) {
+    if (activeSocket || debuggerAttached || connectingTabId !== null) {
+      void disconnect("credentials_changed");
+    }
   }
 });
 

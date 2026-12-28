@@ -282,7 +282,7 @@ describe("extension WebSocket auth & protocol", () => {
     const srv = await startTestServer();
     const ext1 = await connectRawWs(srv.extPort, "/ext");
     ext1.sendJson({ type: "auth", token: TEST_TOKEN });
-    assert.deepEqual(await ext1.nextJson(), { type: "auth_ok" });
+    assert.deepEqual(await ext1.nextJson(), { type: "auth_ok", room: "default" });
 
     const intruder = await connectRawWs(srv.extPort, "/ext");
     intruder.sendJson({ type: "auth", token: "z".repeat(32) });
@@ -299,7 +299,7 @@ describe("extension WebSocket auth & protocol", () => {
     const srv = await startTestServer();
     const ext1 = await connectRawWs(srv.extPort, "/ext");
     ext1.sendJson({ type: "auth", token: TEST_TOKEN });
-    assert.deepEqual(await ext1.nextJson(), { type: "auth_ok" });
+    assert.deepEqual(await ext1.nextJson(), { type: "auth_ok", room: "default" });
     ext1.sendJson({ type: "tab", tabId: 1, title: "Old", url: "https://old.test" });
 
     const cdp = await connectRawWs(srv.cdpPort, "/devtools/page/tab-1");
@@ -308,7 +308,7 @@ describe("extension WebSocket auth & protocol", () => {
 
     const ext2 = await connectRawWs(srv.extPort, "/ext");
     ext2.sendJson({ type: "auth", token: TEST_TOKEN });
-    assert.deepEqual(await ext2.nextJson(), { type: "auth_ok" });
+    assert.deepEqual(await ext2.nextJson(), { type: "auth_ok", room: "default" });
 
     const replacedClose = await ext1.nextFrame();
     assert.equal(replacedClose.opcode, 0x08);
@@ -328,7 +328,7 @@ describe("extension WebSocket auth & protocol", () => {
     const srv = await startTestServer({ maxFrameSize: 128 * 1024 });
     const ext = await connectRawWs(srv.extPort, "/ext");
     ext.sendJson({ type: "auth", token: TEST_TOKEN });
-    assert.deepEqual(await ext.nextJson(), { type: "auth_ok" });
+    assert.deepEqual(await ext.nextJson(), { type: "auth_ok", room: "default" });
 
     ext.sendJson({ type: "tab", tabId: 7, title: "Demo", url: "https://example.com" });
     const cdp = await connectRawWs(srv.cdpPort, "/devtools/page/tab-7");
@@ -470,7 +470,7 @@ describe("CDP round-trip & disconnect safety", () => {
     const srv = await startTestServer();
     const ext = await connectRawWs(srv.extPort, "/ext");
     ext.sendJson({ type: "auth", token: TEST_TOKEN });
-    assert.deepEqual(await ext.nextJson(), { type: "auth_ok" });
+    assert.deepEqual(await ext.nextJson(), { type: "auth_ok", room: "default" });
 
     const health = await fetch(`http://127.0.0.1:${srv.extPort}/healthz`);
     assert.deepEqual(await health.json(), { ok: true, connected: true });
@@ -555,7 +555,7 @@ describe("CDP round-trip & disconnect safety", () => {
     const srv = await startTestServer();
     const ext = await connectRawWs(srv.extPort, "/ext");
     ext.sendJson({ type: "auth", token: TEST_TOKEN });
-    assert.deepEqual(await ext.nextJson(), { type: "auth_ok" });
+    assert.deepEqual(await ext.nextJson(), { type: "auth_ok", room: "default" });
     ext.sendJson({ type: "tab", tabId: 9, title: "Test", url: "https://example.com" });
 
     const cdp = await connectRawWs(srv.cdpPort, "/devtools/page/tab-9");
@@ -582,7 +582,7 @@ describe("CDP round-trip & disconnect safety", () => {
 
     const ext = await connectRawWs(srv.extPort, "/ext");
     ext.sendJson({ type: "auth", token: TEST_TOKEN });
-    assert.deepEqual(await ext.nextJson(), { type: "auth_ok" });
+    assert.deepEqual(await ext.nextJson(), { type: "auth_ok", room: "default" });
     ext.sendJson({ type: "tab", tabId: 1, title: "Slow", url: "https://slow.test" });
 
     cdp.sendJson({ id: 2, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } });
@@ -598,5 +598,301 @@ describe("CDP round-trip & disconnect safety", () => {
 
     ext.close();
     cdp.close();
+  });
+});
+
+describe("TV-style pairing & multi-room isolation", () => {
+  test("starts without static token in pairMode and still fails closed with empty token", async () => {
+    const prev = process.env.BROWSER_RELAY_TOKEN;
+    delete process.env.BROWSER_RELAY_TOKEN;
+    try {
+      await assert.rejects(() =>
+        startRelayServer({ extPort: 0, cdpPort: 0, log: () => {} }),
+      );
+      await assert.rejects(() =>
+        startRelayServer({ token: "", pairMode: true, extPort: 0, cdpPort: 0, log: () => {} }),
+      );
+      activeServer = await startRelayServer({
+        pairMode: true,
+        extPort: 0,
+        cdpPort: 0,
+        log: () => {},
+      });
+      const health = await fetch(`http://127.0.0.1:${activeServer.extPort}/healthz`);
+      assert.deepEqual(await health.json(), { ok: true, connected: false });
+    } finally {
+      if (prev !== undefined) {
+        process.env.BROWSER_RELAY_TOKEN = prev;
+      }
+    }
+  });
+
+  test("pairs two rooms with 6-digit codes, isolates CDP traffic, lists rooms, and revokes cleanly", async () => {
+    activeServer = await startRelayServer({
+      pairMode: true,
+      extPort: 0,
+      cdpPort: 0,
+      log: () => {},
+    });
+    const srv = activeServer;
+
+    const pubCreate = await fetch(`http://127.0.0.1:${srv.extPort}/pair/create`, {
+      method: "POST",
+    });
+    assert.equal(pubCreate.status, 404);
+
+    const csrfOrigin = await fetch(`http://127.0.0.1:${srv.cdpPort}/pair/create`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://evil.example",
+      },
+      body: JSON.stringify({ room: "alice" }),
+    });
+    assert.equal(csrfOrigin.status, 403);
+
+    const csrfType = await fetch(`http://127.0.0.1:${srv.cdpPort}/pair/create`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: JSON.stringify({ room: "alice" }),
+    });
+    assert.equal(csrfType.status, 415);
+
+    const createAlice = await fetch(`http://127.0.0.1:${srv.cdpPort}/pair/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ room: "alice" }),
+    });
+    assert.equal(createAlice.status, 200);
+    const aliceCode = await createAlice.json();
+    assert.match(aliceCode.code, /^\d{3}-\d{3}$/);
+    assert.equal(aliceCode.room, "alice");
+
+    const createBob = await fetch(`http://127.0.0.1:${srv.cdpPort}/pair/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ room: "bob" }),
+    });
+    const bobCode = await createBob.json();
+    assert.equal(bobCode.room, "bob");
+
+    const badRoom = await fetch(`http://127.0.0.1:${srv.cdpPort}/pair/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ room: "../evil" }),
+    });
+    assert.equal(badRoom.status, 400);
+
+    await assert.rejects(
+      () => connectRawWs(srv.cdpPort, "/rooms/ghost/devtools/page/tab-1"),
+      /404/,
+    );
+    const ghostRooms = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms`)).json();
+    assert.equal(ghostRooms.rooms.some((r) => r.room === "ghost"), false);
+
+    const webOrigin = await fetch(`http://127.0.0.1:${srv.extPort}/pair/exchange`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://evil.example",
+      },
+      body: JSON.stringify({ code: aliceCode.code }),
+    });
+    assert.equal(webOrigin.status, 403);
+
+    const exAlice = await fetch(`http://127.0.0.1:${srv.extPort}/pair/exchange`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "chrome-extension://abcdef",
+      },
+      body: JSON.stringify({ code: aliceCode.code.replace("-", " ") }),
+    });
+    assert.equal(exAlice.status, 200);
+    const aliceAuth = await exAlice.json();
+    assert.equal(aliceAuth.room, "alice");
+    assert.ok(aliceAuth.token.length >= 32);
+
+    const replay = await fetch(`http://127.0.0.1:${srv.extPort}/pair/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: aliceCode.code }),
+    });
+    assert.equal(replay.status, 401);
+
+    const exBob = await fetch(`http://127.0.0.1:${srv.extPort}/pair/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: bobCode.code }),
+    });
+    assert.equal(exBob.status, 200);
+    const bobAuth = await exBob.json();
+    assert.equal(bobAuth.room, "bob");
+
+    const extAlice = await connectRawWs(srv.extPort, "/ext");
+    extAlice.sendJson({ type: "auth", token: aliceAuth.token });
+    assert.deepEqual(await extAlice.nextJson(), { type: "auth_ok", room: "alice" });
+    extAlice.sendJson({ type: "tab", tabId: 10, title: "Alice Tab", url: "https://alice.test" });
+
+    const extBob = await connectRawWs(srv.extPort, "/ext");
+    extBob.sendJson({ type: "auth", token: bobAuth.token });
+    assert.deepEqual(await extBob.nextJson(), { type: "auth_ok", room: "bob" });
+    extBob.sendJson({ type: "tab", tabId: 20, title: "Bob Tab", url: "https://bob.test" });
+
+    const defaultList = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/json/list`)).json();
+    assert.deepEqual(defaultList, []);
+
+    const aliceList = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms/alice/json/list`)).json();
+    assert.equal(aliceList.length, 1);
+    assert.equal(aliceList[0].title, "Alice Tab");
+
+    const bobList = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms/bob/json/list`)).json();
+    assert.equal(bobList.length, 1);
+    assert.equal(bobList[0].title, "Bob Tab");
+
+    const aliceVer = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms/alice/json/version`)).json();
+    assert.equal(
+      aliceVer.webSocketDebuggerUrl,
+      `ws://127.0.0.1:${srv.cdpPort}/rooms/alice/devtools/browser/relay`,
+    );
+
+    const roomsRes = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms`)).json();
+    assert.ok(roomsRes.rooms.some((r) => r.room === "alice" && r.connected === true));
+    assert.ok(roomsRes.rooms.some((r) => r.room === "bob" && r.connected === true));
+    assert.equal(JSON.stringify(roomsRes).includes(aliceAuth.token), false);
+
+    const cdpAlice = await connectRawWs(srv.cdpPort, "/rooms/alice/devtools/page/tab-10");
+    const cdpBob = await connectRawWs(srv.cdpPort, "/rooms/bob/devtools/page/tab-20");
+
+    cdpAlice.sendJson({ id: 1, method: "Runtime.evaluate", params: { expression: "1" } });
+    const aliceCmd = await extAlice.nextJson();
+    assert.equal(aliceCmd.method, "Runtime.evaluate");
+    extAlice.sendJson({ type: "cdp_result", id: aliceCmd.id, result: { owner: "alice" } });
+    assert.deepEqual((await cdpAlice.nextJson()).result, { owner: "alice" });
+
+    const revoke = await fetch(`http://127.0.0.1:${srv.cdpPort}/pair/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ room: "alice" }),
+    });
+    assert.deepEqual(await revoke.json(), { ok: true, room: "alice", revoked: 1 });
+    const aliceClose = await extAlice.nextFrame();
+    assert.equal(aliceClose.payload.readUInt16BE(0), 4001);
+
+    const reuse = await connectRawWs(srv.extPort, "/ext");
+    reuse.sendJson({ type: "auth", token: aliceAuth.token });
+    const reuseClose = await reuse.nextFrame();
+    assert.equal(reuseClose.payload.readUInt16BE(0), 4001);
+
+    cdpBob.sendJson({ id: 2, method: "Runtime.evaluate", params: { expression: "2" } });
+    const bobCmd = await extBob.nextJson();
+    extBob.sendJson({ type: "cdp_result", id: bobCmd.id, result: { owner: "bob" } });
+    assert.deepEqual((await cdpBob.nextJson()).result, { owner: "bob" });
+
+    extBob.close();
+    cdpAlice.close();
+    cdpBob.close();
+  });
+
+  test("expires codes, keeps valid codes across lockout cooldown, and rejects bad payloads", async () => {
+    activeServer = await startRelayServer({
+      pairMode: true,
+      pairCodeTtlMs: 250,
+      pairLockoutMs: 120,
+      extPort: 0,
+      cdpPort: 0,
+      log: () => {},
+    });
+    const srv = activeServer;
+
+    const expired = srv.createPairCode("default");
+    await new Promise((r) => setTimeout(r, 280));
+    const exExpired = await fetch(`http://127.0.0.1:${srv.extPort}/pair/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: expired.code }),
+    });
+    assert.equal(exExpired.status, 401);
+
+    const tooBig = await fetch(`http://127.0.0.1:${srv.extPort}/pair/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "x".repeat(2048),
+    });
+    assert.equal(tooBig.status, 413);
+    assert.equal(tooBig.headers.get("connection"), "close");
+
+    const badJson = await fetch(`http://127.0.0.1:${srv.extPort}/pair/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{not-json",
+    });
+    assert.equal(badJson.status, 400);
+
+    const validOther = srv.createPairCode("team");
+    for (let i = 0; i < 4; i++) {
+      const r = await fetch(`http://127.0.0.1:${srv.extPort}/pair/exchange`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: "000-000" }),
+      });
+      if (i < 3) {
+        assert.equal(r.status, 401);
+      } else {
+        assert.equal(r.status, 429);
+        assert.ok(Number(r.headers.get("retry-after")) > 0);
+      }
+    }
+
+    const duringLockout = await fetch(`http://127.0.0.1:${srv.extPort}/pair/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: validOther.code }),
+    });
+    assert.equal(duringLockout.status, 429);
+
+    srv.createPairCode("noise");
+    const stillLocked = await fetch(`http://127.0.0.1:${srv.extPort}/pair/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: validOther.code }),
+    });
+    assert.equal(stillLocked.status, 429);
+
+    await new Promise((r) => setTimeout(r, 150));
+    const afterLockout = await fetch(`http://127.0.0.1:${srv.extPort}/pair/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: validOther.code }),
+    });
+    assert.equal(afterLockout.status, 200);
+    assert.equal((await afterLockout.json()).room, "team");
+  });
+
+  test("rate limits /pair/exchange to 10 requests per minute", async () => {
+    activeServer = await startRelayServer({
+      pairMode: true,
+      pairLockoutMs: 10,
+      extPort: 0,
+      cdpPort: 0,
+      log: () => {},
+    });
+    const srv = activeServer;
+    let sawRateLimit = false;
+    for (let i = 0; i < 12; i++) {
+      const r = await fetch(`http://127.0.0.1:${srv.extPort}/pair/exchange`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: "abc" }),
+      });
+      if (r.status === 429) {
+        assert.equal((await r.json()).error, "rate_limited");
+        assert.ok(Number(r.headers.get("retry-after")) > 0);
+        sawRateLimit = true;
+        break;
+      }
+      assert.equal(r.status, 400);
+    }
+    assert.equal(sawRateLimit, true);
   });
 });

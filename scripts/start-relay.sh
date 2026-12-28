@@ -14,16 +14,21 @@ STATE_DIR="${RELAY_STATE_DIR:-/tmp/my-browser}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY_SCRIPT="${RELAY_SCRIPT:-${SCRIPT_DIR}/../relay/browser-relay.mjs}"
 
-if [ -z "${BROWSER_RELAY_TOKEN:-}" ]; then
-  echo "BROWSER_RELAY_TOKEN is not set; skipping my-browser relay startup (fail-open)."
+PAIR_MODE="${RELAY_PAIR_MODE:-0}"
+
+if [ -z "${BROWSER_RELAY_TOKEN:-}" ] && [ "$PAIR_MODE" != "1" ]; then
+  echo "BROWSER_RELAY_TOKEN is not set (and RELAY_PAIR_MODE!=1); skipping my-browser relay startup (fail-open)."
   exit 0
 fi
 
-echo "::add-mask::${BROWSER_RELAY_TOKEN}"
-
-if [ "${#BROWSER_RELAY_TOKEN}" -lt 16 ]; then
-  echo "::warning::BROWSER_RELAY_TOKEN is shorter than 16 chars; skipping my-browser relay (fail-open)."
-  exit 0
+if [ -n "${BROWSER_RELAY_TOKEN:-}" ]; then
+  echo "::add-mask::${BROWSER_RELAY_TOKEN}"
+  if [ "${#BROWSER_RELAY_TOKEN}" -lt 16 ]; then
+    echo "::warning::BROWSER_RELAY_TOKEN is shorter than 16 chars; skipping my-browser relay (fail-open)."
+    exit 0
+  fi
+else
+  unset BROWSER_RELAY_TOKEN
 fi
 
 if ! command -v node >/dev/null 2>&1; then
@@ -53,8 +58,13 @@ if curl -sf --max-time 1 "http://127.0.0.1:${EXT_PORT}/healthz" >/dev/null 2>&1;
   exit 0
 fi
 
+RELAY_ARGS=()
+if [ "$PAIR_MODE" = "1" ]; then
+  RELAY_ARGS+=(--pair)
+fi
+
 RELAY_EXT_PORT="$EXT_PORT" RELAY_CDP_PORT="$CDP_PORT" \
-  nohup node "$RELAY_SCRIPT" > "${STATE_DIR}/relay.log" 2>&1 &
+  nohup node "$RELAY_SCRIPT" "${RELAY_ARGS[@]}" > "${STATE_DIR}/relay.log" 2>&1 &
 RELAY_PID=$!
 echo "$RELAY_PID" > "${STATE_DIR}/relay.pid"
 
@@ -103,6 +113,13 @@ if [ -z "$TUNNEL_HOST" ]; then
 fi
 
 echo "my-browser relay ready: cdp=127.0.0.1:${CDP_PORT} tunnel=${TUNNEL_HOST}"
+if [ "$PAIR_MODE" = "1" ]; then
+  if [ "${RELAY_PRINT_PAIR_CODE:-0}" = "1" ]; then
+    grep 'pairing code:' "${STATE_DIR}/relay.log" || true
+  else
+    echo "pairing mode active: mint a fresh code locally via POST http://127.0.0.1:${CDP_PORT}/pair/create"
+  fi
+fi
 
 if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
   echo "TUNNEL_UPDATE_TOKEN not set; skipping slot publish (fail-open)."

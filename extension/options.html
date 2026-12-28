@@ -19,16 +19,43 @@
         font-size: 20px;
         margin: 0 0 8px;
       }
+      h2 {
+        font-size: 15px;
+        margin: 0 0 6px;
+      }
       p.lead {
-        margin: 0 0 24px;
+        margin: 0 0 20px;
         opacity: 0.78;
         font-size: 14px;
+      }
+      .card {
+        border: 1px solid rgba(128, 128, 128, 0.35);
+        border-radius: 10px;
+        padding: 18px;
+        margin-bottom: 18px;
+      }
+      .paired-box {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+        font-size: 14px;
+      }
+      .badge {
+        display: inline-block;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #16a34a;
+        color: #fff;
       }
       label {
         display: block;
         font-size: 13px;
         font-weight: 600;
-        margin: 16px 0 6px;
+        margin: 14px 0 6px;
       }
       input {
         width: 100%;
@@ -39,6 +66,12 @@
         border-radius: 6px;
         background: transparent;
       }
+      input#pairCode {
+        font-size: 22px;
+        letter-spacing: 0.16em;
+        text-align: center;
+        font-variant-numeric: tabular-nums;
+      }
       .hint {
         font-size: 12px;
         opacity: 0.72;
@@ -47,7 +80,8 @@
       .row {
         display: flex;
         gap: 10px;
-        margin-top: 22px;
+        margin-top: 16px;
+        flex-wrap: wrap;
       }
       button {
         padding: 9px 16px;
@@ -57,13 +91,32 @@
         border: 1px solid rgba(128, 128, 128, 0.45);
         cursor: pointer;
       }
-      button#save {
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      button.primary {
         background: #16a34a;
         color: #fff;
         border-color: #15803d;
       }
+      button.danger {
+        background: transparent;
+        color: #dc2626;
+        border-color: rgba(220, 38, 38, 0.5);
+      }
+      details {
+        border: 1px solid rgba(128, 128, 128, 0.3);
+        border-radius: 10px;
+        padding: 12px 18px;
+      }
+      summary {
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 600;
+      }
       #status {
-        margin-top: 16px;
+        margin-top: 14px;
         font-size: 13px;
         min-height: 20px;
       }
@@ -73,46 +126,100 @@
       .err {
         color: #dc2626;
       }
+      [hidden] {
+        display: none !important;
+      }
     </style>
   </head>
   <body>
     <h1>My Browser</h1>
     <p class="lead">
-      Set this once. Click the extension icon on any tab to share just that tab
-      with your remote AI runner.
+      Pair once with a 6-digit code, then click the toolbar icon on any tab to
+      share just that tab with your remote AI runner.
     </p>
 
-    <label for="discoveryUrl">Relay discovery URL</label>
-    <input
-      id="discoveryUrl"
-      type="url"
-      autocomplete="off"
-      spellcheck="false"
-      placeholder="https://tubelens-neon.vercel.app/api/v1/tunnel-url?name=my-browser"
-    />
-    <div class="hint">
-      Must return a JSON object with <code>data.url</code> pointing to an
-      <code>https://*.trycloudflare.com</code> relay host.
+    <div id="pairedCard" class="card" hidden>
+      <div class="paired-box">
+        <div>
+          <span class="badge">Paired</span>
+          <span id="pairedSummary"></span>
+        </div>
+        <button id="unpair" class="danger" type="button">Unpair</button>
+      </div>
     </div>
 
-    <label for="token">Relay token (BROWSER_RELAY_TOKEN)</label>
-    <input
-      id="token"
-      type="password"
-      autocomplete="off"
-      spellcheck="false"
-      placeholder="Paste the token stored in GitHub Actions secret"
-    />
-    <div class="hint">
-      Stored only in <code>chrome.storage.local</code> on this device. Sent only
-      as the first WebSocket frame after connecting to a verified
-      <code>trycloudflare.com</code> tunnel.
+    <div class="card">
+      <h2>Quick pair (6-digit code)</h2>
+      <div class="hint">
+        Enter the 6-digit code printed by your relay (expires in 2 minutes).
+      </div>
+
+      <label for="pairCode">Pairing code</label>
+      <input
+        id="pairCode"
+        type="text"
+        inputmode="numeric"
+        maxlength="24"
+        autocomplete="one-time-code"
+        spellcheck="false"
+        placeholder="482-910"
+      />
+
+      <label for="pairTarget">Relay URL or discovery URL</label>
+      <input
+        id="pairTarget"
+        type="url"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="https://tubelens-neon.vercel.app/api/v1/tunnel-url?name=my-browser"
+      />
+      <div class="hint">
+        Leave default for TubeLens auto-discovery, or paste a direct
+        <code>https://*.trycloudflare.com</code> relay URL.
+      </div>
+
+      <div class="row">
+        <button id="pairBtn" class="primary" type="button">
+          Pair this browser
+        </button>
+      </div>
     </div>
 
-    <div class="row">
-      <button id="save" type="button">Save</button>
-      <button id="test" type="button">Test discovery URL</button>
-    </div>
+    <details>
+      <summary>Advanced: manual token / custom discovery URL</summary>
+
+      <label for="discoveryUrl">Relay discovery URL</label>
+      <input
+        id="discoveryUrl"
+        type="url"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="https://tubelens-neon.vercel.app/api/v1/tunnel-url?name=my-browser"
+      />
+      <div class="hint">
+        Must return a JSON object with <code>data.url</code> pointing to an
+        <code>https://*.trycloudflare.com</code> relay host.
+      </div>
+
+      <label for="token">Relay token (BROWSER_RELAY_TOKEN)</label>
+      <input
+        id="token"
+        type="password"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="Paste the token stored in GitHub Actions secret"
+      />
+      <div class="hint">
+        Stored only in <code>chrome.storage.local</code> on this device. Sent
+        only as the first WebSocket frame after connecting to a verified
+        <code>trycloudflare.com</code> tunnel.
+      </div>
+
+      <div class="row">
+        <button id="save" class="primary" type="button">Save</button>
+        <button id="test" type="button">Test discovery URL</button>
+      </div>
+    </details>
 
     <div id="status" role="status" aria-live="polite"></div>
 

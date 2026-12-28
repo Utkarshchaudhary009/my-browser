@@ -1,24 +1,33 @@
 # My Browser
 
-Self-hosted Chrome Extension → CDP WebSocket relay with zero runtime npm dependencies.
+Self-hosted, **$0 forever** Chrome Extension → CDP WebSocket relay with zero runtime npm dependencies.
 
-Lets a remote AI agent on an ephemeral GitHub Actions runner drive **one tab** inside your real Chrome on a weak PC — with zero cookie exports, zero Tailscale, zero Node on your PC, and zero third-party relay servers.
+Lets a remote AI agent on a runner drive **one logged-in tab** inside your real Chrome on a weak PC — no cookie exports, no Tailscale, no Node on your PC, and no third-party relay servers.
 
-## 15-second first-time setup
+## Download the extension
 
-1. Generate a shared secret token:
+**[Download `my-browser-extension.zip` (latest release)](https://github.com/Utkarshchaudhary009/my-browser/releases/latest/download/my-browser-extension.zip)**
+
+## Fast first-time setup (about 25 seconds)
+
+1. Click the **Download** link above and unzip `my-browser-extension.zip` (it creates one clean `my-browser-extension` folder).
+2. Open `chrome://extensions`, turn on **Developer mode** (top-right), click **Load unpacked**, and pick the `my-browser-extension` folder.
+   - Pin **My Browser** to your toolbar (puzzle icon → pin).
+3. Start your relay with pairing mode on:
    ```bash
-   openssl rand -hex 32
+   node relay/browser-relay.mjs --pair
    ```
-2. Add it as a GitHub Actions secret named **`BROWSER_RELAY_TOKEN`** on the repo running your runner (e.g. `Utkarshchaudhary009/tubelens`).
-3. Download/clone this repo on your PC, open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**, and pick the `extension/` folder.
-4. Click **My Browser → Options**, keep the default discovery URL (`https://tubelens-neon.vercel.app/api/v1/tunnel-url?name=my-browser`), paste the same `BROWSER_RELAY_TOKEN`, and hit **Save**.
+   It prints a one-time **6-digit code** (like `482-910`, expires in 2 minutes).
+4. Right-click **My Browser → Options**, type that **6-digit code** (leave default discovery URL or paste your `https://*.trycloudflare.com` relay URL), and click **Pair this browser**.
+   - Done — it swaps the code for a private device token and saves it in Chrome.
+
+> **Using your own TubeLens runner with `BROWSER_RELAY_TOKEN`?** Open **Advanced: manual token / custom discovery URL** inside Options, paste your `BROWSER_RELAY_TOKEN`, and click **Save**. Both modes work side by side.
 
 ## 2-second daily usage
 
 1. Open the logged-in tab you want the AI to use.
 2. Click the **My Browser** icon:
-   - `...` amber = discovering live runner and connecting
+   - `...` amber = connecting
    - `ON` green = connected and sharing **this tab only**
    - `!` red = error (hover icon for reason)
 3. Run CDP tooling on the runner:
@@ -27,12 +36,46 @@ Lets a remote AI agent on an ephemeral GitHub Actions runner drive **one tab** i
    ```
 4. Click the icon again (or Chrome's **Cancel** banner) to disconnect instantly.
 
+## Multi-user rooms & TV-style pairing
+
+Multiple people or devices can share one relay process with complete isolation — each room has its own active tab, WebSocket, pending CDP commands, and paired device tokens.
+
+Start in pairing mode (no pre-shared `BROWSER_RELAY_TOKEN` required):
+
+```bash
+node relay/browser-relay.mjs --pair
+```
+
+Loopback-only control endpoints (`127.0.0.1:9222`, **never** exposed through `cloudflared`):
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /pair/create` | Body `{"room":"alice"}` (default `"default"`). Returns a 2-minute single-use `XXX-XXX` pairing code. |
+| `GET /rooms` | Lists rooms, whether an extension is connected, and the shared tab metadata (no tokens). |
+| `POST /pair/revoke` | Body `{"room":"alice"}`. Revokes all paired device tokens for that room and disconnects it. |
+| `/rooms/<room>/json/version` | Room-scoped CDP discovery. |
+| `/rooms/<room>/json/list` | Room-scoped tab list. |
+| `/rooms/<room>/devtools/browser/relay` | Room-scoped browser CDP WebSocket. |
+| `/rooms/<room>/devtools/page/<targetId>` | Room-scoped page CDP WebSocket. |
+
+Public tunneled endpoints (`:9223`, exposed via `cloudflared`):
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /healthz` | Returns `{"ok":true,"connected":<bool>}` (no room IDs, URLs, or secrets). |
+| `POST /pair/exchange` | Body `{"code":"482-910"}`. Single-use, rate-limited (10/min), locks out after 5 wrong guesses, rejects `http(s)` browser origins. Returns `{token, room}`. |
+| `WS /ext` | First JSON frame must be `{"type":"auth","token":"..."}` within 5 seconds; replies `{"type":"auth_ok","room":"..."}`. |
+
+The unprefixed CDP routes (`/json/version`, `/json/list`, `/devtools/browser/relay`, `/devtools/page/<targetId>`) map to room `"default"`, so existing `agent-browser --cdp 9222` commands work unchanged.
+
 ## Security notes
 
-- **Fail-closed auth:** `relay/browser-relay.mjs` refuses to start if `BROWSER_RELAY_TOKEN` is missing or shorter than 16 chars.
-- **No token in URLs:** auth is sent as the first WebSocket JSON frame (`{ "type": "auth", "token": "..." }`) within 5 seconds and verified with SHA-256 + `crypto.timingSafeEqual`. Query-string tokens are ignored.
-- **Strict host pinning:** the extension validates the discovered URL against `https://*.trycloudflare.com` before opening `wss://` or sending the token.
-- **Loopback CDP:** port `9222` binds strictly to `127.0.0.1` and is never exposed through `cloudflared`. Only port `9223` (`/ext` + `/healthz`) is tunneled.
+- **Fail-closed startup:** `relay/browser-relay.mjs` refuses to start unless `BROWSER_RELAY_TOKEN` (≥16 chars, no leading/trailing spaces) **or** `--pair` / `RELAY_PAIR_MODE=1` is set.
+- **No token in URLs:** auth is sent as the first WebSocket JSON frame and verified with SHA-256 + `crypto.timingSafeEqual`. Query-string tokens are ignored.
+- **Safe 6-digit pairing:** codes expire in 2 minutes, are single-use, are compared via SHA-256 + `timingSafeEqual`, trigger a 60s cooldown after 5 wrong guesses (without deleting valid codes or letting new codes clear the cooldown), and are rate-limited to 10 requests/minute.
+- **No accidental CI code leaks:** `scripts/start-relay.sh` in `RELAY_PAIR_MODE=1` does **not** print the live pairing code into Actions logs by default; mint a fresh code inside your private runner/agent session via `POST http://127.0.0.1:9222/pair/create` (or set `RELAY_PRINT_PAIR_CODE=1` only on private logs).
+- **Strict host pinning:** the extension validates both discovery results and direct relay URLs against `https://*.trycloudflare.com` before exchanging codes, opening `wss://`, or sending tokens.
+- **Loopback CDP & admin:** port `9222` (CDP, `/pair/create`, `/pair/revoke`, `/rooms`) binds strictly to `127.0.0.1` with `Host`/`Origin` checks and is never exposed through `cloudflared`.
 - **Tab-scoped opt-in:** nothing leaves Chrome unless you click the icon on a tab; Chrome shows its native debugging banner with a one-click Cancel kill switch.
 - **Why not phone browsers:** mobile Chrome/Safari do not support the `chrome.debugger` extension API.
 
@@ -40,25 +83,32 @@ Lets a remote AI agent on an ephemeral GitHub Actions runner drive **one tab** i
 
 Requires Node 24+ and `cloudflared` (no `npm install`):
 
+Solo token mode (existing TubeLens runner flow):
+
 ```bash
 BROWSER_RELAY_TOKEN="..." \
 TUNNEL_UPDATE_TOKEN="..." \
 bash scripts/start-relay.sh
 ```
 
-Or run the relay directly:
+Pairing mode (no manual `BROWSER_RELAY_TOKEN` needed):
 
 ```bash
-BROWSER_RELAY_TOKEN="..." node relay/browser-relay.mjs
+RELAY_PAIR_MODE=1 \
+TUNNEL_UPDATE_TOKEN="..." \
+bash scripts/start-relay.sh
 ```
 
 Environment variables:
-- `BROWSER_RELAY_TOKEN` (required, ≥16 chars)
+- `BROWSER_RELAY_TOKEN` (required unless `RELAY_PAIR_MODE=1`, ≥16 chars)
+- `RELAY_PAIR_MODE` (set to `1` to enable passwordless startup with an initial 6-digit pairing code)
 - `RELAY_EXT_PORT` (default `9223`, exposed via `cloudflared`)
 - `RELAY_CDP_PORT` (default `9222`, loopback `127.0.0.1` only)
 
-## Development
+## Development & releases
 
 ```bash
 node --test relay/browser-relay.test.mjs
 ```
+
+Pushing a `v*` tag (e.g. `v0.2.0`) runs [`.github/workflows/release.yml`](.github/workflows/release.yml), verifies tests/syntax, packages `my-browser-extension.zip`, and attaches it to the GitHub Release so the download link at the top of this README always serves the latest build.

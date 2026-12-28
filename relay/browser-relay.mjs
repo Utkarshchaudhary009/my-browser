@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import { pathToFileURL } from "node:url";
 
@@ -11,6 +11,17 @@ const DEFAULT_MAX_FRAME_SIZE = 16 * 1024 * 1024;
 const DEFAULT_PRE_AUTH_MAX_FRAME_SIZE = 4096;
 const MAX_UNAUTH_EXT_SOCKETS = 8;
 const MIN_TOKEN_LENGTH = 16;
+const DEFAULT_ROOM = "default";
+const ROOM_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/;
+const PAIR_CODE_RE = /^\d{6}$/;
+const DEFAULT_PAIR_CODE_TTL_MS = 120000;
+const MAX_PAIR_CODES = 32;
+const MAX_PAIRED_TOKENS = 256;
+const MAX_PAIR_BODY_BYTES = 1024;
+const MAX_PAIR_EXCHANGE_PER_MIN = 10;
+const MAX_PAIR_FAILURES = 5;
+const PAIR_RATE_WINDOW_MS = 60000;
+const PAIR_LOCKOUT_MS = 60000;
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -472,14 +483,140 @@ function acceptUpgrade(req, socket, head, wsOptions) {
   return conn;
 }
 
-function sendJsonHttp(res, statusCode, payload) {
+function sendJsonHttp(res, statusCode, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "Content-Length": Buffer.byteLength(body),
+    ...extraHeaders,
   });
   res.end(body);
+}
+
+function normalizePairCode(raw) {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const digits = raw.replace(/[\s-]/g, "");
+  return PAIR_CODE_RE.test(digits) ? digits : null;
+}
+
+function formatPairCode(digits) {
+  return `${digits.slice(0, 3)}-${digits.slice(3)}`;
+}
+
+function isValidRoomId(raw) {
+  return typeof raw === "string" && ROOM_ID_RE.test(raw);
+}
+
+function isAllowedPairOrigin(originHeader) {
+  if (originHeader === undefined || originHeader === "") {
+    return true;
+  }
+  if (typeof originHeader !== "string") {
+    return false;
+  }
+  return originHeader.trim().toLowerCase().startsWith("chrome-extension://");
+}
+
+function readJsonBody(
+  req,
+  { maxBytes = MAX_PAIR_BODY_BYTES, requireJsonContentType = false } = {},
+) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    let settled = false;
+
+    const fail = (status, code) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      const err = new Error(code);
+      err.status = status;
+      err.code = code;
+      reject(err);
+    };
+
+    req.on("data", (chunk) => {
+      if (settled) {
+        return;
+      }
+      size += chunk.length;
+      if (size > maxBytes) {
+        req.resume();
+        fail(413, "payload_too_large");
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on("end", () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (size === 0) {
+        resolve({});
+        return;
+      }
+      if (requireJsonContentType) {
+        const ct = String(req.headers["content-type"] ?? "").toLowerCase();
+        if (!ct.includes("application/json")) {
+          const err = new Error("unsupported_media_type");
+          err.status = 415;
+          err.code = "unsupported_media_type";
+          reject(err);
+          return;
+        }
+      }
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          const err = new Error("invalid_json");
+          err.status = 400;
+          err.code = "invalid_json";
+          reject(err);
+          return;
+        }
+        resolve(parsed);
+      } catch {
+        const err = new Error("invalid_json");
+        err.status = 400;
+        err.code = "invalid_json";
+        reject(err);
+      }
+    });
+
+    req.on("error", () => fail(400, "bad_request"));
+  });
+}
+
+function parseCdpRoute(pathname) {
+  if (pathname.startsWith("/rooms/")) {
+    const rest = pathname.slice("/rooms/".length);
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx === -1) {
+      return { error: 404 };
+    }
+    let room;
+    try {
+      room = decodeURIComponent(rest.slice(0, slashIdx));
+    } catch {
+      return { error: 400 };
+    }
+    if (!isValidRoomId(room)) {
+      return { error: 400 };
+    }
+    return {
+      room,
+      subpath: rest.slice(slashIdx),
+      prefix: `/rooms/${encodeURIComponent(room)}`,
+    };
+  }
+  return { room: DEFAULT_ROOM, subpath: pathname, prefix: "" };
 }
 
 function buildTargetInfo(tab, attached) {
@@ -510,10 +647,13 @@ function jsonRpcResult(id, result, sessionId) {
 }
 
 export async function startRelayServer(options = {}) {
-  const token = validateToken(
-    options.token ?? process.env.BROWSER_RELAY_TOKEN,
+  const rawToken =
+    options.token !== undefined ? options.token : process.env.BROWSER_RELAY_TOKEN;
+  const pairMode = Boolean(
+    options.pairMode ?? process.env.RELAY_PAIR_MODE === "1",
   );
-  const expectedDigest = sha256(token);
+  const expectedDigest =
+    rawToken !== undefined || !pairMode ? sha256(validateToken(rawToken)) : null;
   const extPort = Number(
     options.extPort ?? process.env.RELAY_EXT_PORT ?? DEFAULT_EXT_PORT,
   );
@@ -526,6 +666,10 @@ export async function startRelayServer(options = {}) {
   const commandTimeoutMs = Number(
     options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
   );
+  const pairCodeTtlMs = Number(
+    options.pairCodeTtlMs ?? DEFAULT_PAIR_CODE_TTL_MS,
+  );
+  const pairLockoutMs = Number(options.pairLockoutMs ?? PAIR_LOCKOUT_MS);
   const maxFrameSize = Number(options.maxFrameSize ?? DEFAULT_MAX_FRAME_SIZE);
   const preAuthMaxFrameSize = Math.min(
     maxFrameSize,
@@ -533,18 +677,122 @@ export async function startRelayServer(options = {}) {
   );
   const log = options.log ?? ((line) => process.stdout.write(`${line}\n`));
 
-  let activeExt = null;
-  let activeTab = null;
   let unauthExtCount = 0;
   let nextRelayCmdId = 1;
-  let nextSessionSeq = 1;
-  const pendingCommands = new Map();
-  const cdpClients = new Set();
+  let pairConsecutiveFailures = 0;
+  let pairLockoutUntil = 0;
+  let pairExchangeTimestamps = [];
+  const pairCodes = new Map();
+  const pairedTokens = [];
+  const rooms = new Map();
 
-  const rejectAllPending = (message) => {
-    for (const [relayId, entry] of pendingCommands.entries()) {
+  const getRoom = (roomId, create = true) => {
+    let room = rooms.get(roomId);
+    if (!room && create) {
+      room = {
+        id: roomId,
+        activeExt: null,
+        activeExtPaired: false,
+        activeTokenDigest: null,
+        activeTab: null,
+        nextSessionSeq: 1,
+        pendingCommands: new Map(),
+        cdpClients: new Set(),
+      };
+      rooms.set(roomId, room);
+    }
+    return room ?? null;
+  };
+
+  getRoom(DEFAULT_ROOM);
+
+  const pruneExpiredPairCodes = (now = Date.now()) => {
+    for (const [id, entry] of pairCodes.entries()) {
+      if (entry.expiresAt <= now) {
+        pairCodes.delete(id);
+      }
+    }
+  };
+
+  const createPairCode = (roomId = DEFAULT_ROOM) => {
+    if (!isValidRoomId(roomId)) {
+      throw new Error("Invalid room ID.");
+    }
+    const now = Date.now();
+    pruneExpiredPairCodes(now);
+    while (pairCodes.size >= MAX_PAIR_CODES) {
+      const oldestKey = pairCodes.keys().next().value;
+      pairCodes.delete(oldestKey);
+    }
+    const digits = String(randomInt(100000, 1000000));
+    const id = randomBytes(8).toString("hex");
+    const expiresAt = now + pairCodeTtlMs;
+    pairCodes.set(id, {
+      digest: sha256(digits),
+      room: roomId,
+      expiresAt,
+    });
+    getRoom(roomId);
+    return {
+      code: formatPairCode(digits),
+      room: roomId,
+      expiresAt,
+      expiresInMs: pairCodeTtlMs,
+    };
+  };
+
+  const resolveTokenRoom = (provided) => {
+    if (typeof provided !== "string" || provided.length === 0) {
+      return null;
+    }
+    const candidate = sha256(provided);
+    let matchedRoom = null;
+    let matchedPaired = false;
+    let matchedDigest = null;
+    if (expectedDigest && timingSafeEqual(candidate, expectedDigest)) {
+      matchedRoom = DEFAULT_ROOM;
+      matchedDigest = expectedDigest;
+    }
+    for (const entry of pairedTokens) {
+      if (timingSafeEqual(candidate, entry.digest) && matchedRoom === null) {
+        matchedRoom = entry.room;
+        matchedPaired = true;
+        matchedDigest = entry.digest;
+      }
+    }
+    return matchedRoom === null
+      ? null
+      : { room: matchedRoom, paired: matchedPaired, digest: matchedDigest };
+  };
+
+  const anyRoomConnected = () => {
+    for (const room of rooms.values()) {
+      if (room.activeExt !== null) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const hasSessionForTarget = (client, targetId) => {
+    for (const tid of client.sessions.values()) {
+      if (tid === targetId) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const attachClientToTarget = (room, client, targetId) => {
+    const sessionId = `session-${room.nextSessionSeq++}`;
+    client.sessions.set(sessionId, targetId);
+    return sessionId;
+  };
+
+  const rejectAllPending = (room, message) => {
+    for (const [relayId, entry] of room.pendingCommands.entries()) {
       clearTimeout(entry.timer);
-      pendingCommands.delete(relayId);
+      room.pendingCommands.delete(relayId);
       if (entry.client.ws.isOpen()) {
         entry.client.ws.sendJson(
           jsonRpcError(entry.id, -32000, message, entry.sessionId),
@@ -553,8 +801,8 @@ export async function startRelayServer(options = {}) {
     }
   };
 
-  const notifyTabAttached = (tab) => {
-    for (const client of cdpClients) {
+  const notifyTabAttached = (room, tab) => {
+    for (const client of room.cdpClients) {
       if (client.mode !== "browser" || !client.ws.isOpen()) {
         continue;
       }
@@ -570,7 +818,7 @@ export async function startRelayServer(options = {}) {
         });
       }
       if (client.autoAttach && !hasSessionForTarget(client, tab.targetId)) {
-        const sessionId = attachClientToTarget(client, tab.targetId);
+        const sessionId = attachClientToTarget(room, client, tab.targetId);
         client.ws.sendJson({
           method: "Target.attachedToTarget",
           params: {
@@ -583,11 +831,11 @@ export async function startRelayServer(options = {}) {
     }
   };
 
-  const notifyTabDetached = (tab, reason = "detached") => {
+  const notifyTabDetached = (room, tab, reason = "detached") => {
     if (!tab) {
       return;
     }
-    for (const client of cdpClients) {
+    for (const client of room.cdpClients) {
       if (!client.ws.isOpen()) {
         continue;
       }
@@ -616,29 +864,42 @@ export async function startRelayServer(options = {}) {
     }
   };
 
-  const hasSessionForTarget = (client, targetId) => {
-    for (const tid of client.sessions.values()) {
-      if (tid === targetId) {
-        return true;
+  const clearActiveTab = (room, reason) => {
+    const prev = room.activeTab;
+    room.activeTab = null;
+    rejectAllPending(room, reason);
+    notifyTabDetached(room, prev, reason);
+  };
+
+  const revokeRoom = (roomId) => {
+    if (!isValidRoomId(roomId)) {
+      throw new Error("Invalid room ID.");
+    }
+    let revoked = 0;
+    for (let i = pairedTokens.length - 1; i >= 0; i--) {
+      if (pairedTokens[i].room === roomId) {
+        pairedTokens.splice(i, 1);
+        revoked += 1;
       }
     }
-    return false;
+    for (const [id, entry] of pairCodes.entries()) {
+      if (entry.room === roomId) {
+        pairCodes.delete(id);
+      }
+    }
+    const room = getRoom(roomId, false);
+    if (room && room.activeExt && room.activeExtPaired) {
+      const stale = room.activeExt;
+      room.activeExt = null;
+      room.activeExtPaired = false;
+      room.activeTokenDigest = null;
+      clearActiveTab(room, "Room token revoked");
+      stale.close(4001, "Token revoked");
+    }
+    return { ok: true, room: roomId, revoked };
   };
 
-  const attachClientToTarget = (client, targetId) => {
-    const sessionId = `session-${nextSessionSeq++}`;
-    client.sessions.set(sessionId, targetId);
-    return sessionId;
-  };
-
-  const clearActiveTab = (reason) => {
-    const prev = activeTab;
-    activeTab = null;
-    rejectAllPending(reason);
-    notifyTabDetached(prev, reason);
-  };
-
-  const extServer = http.createServer((req, res) => {
+  const extServer = http.createServer(async (req, res) => {
     let pathname = "/";
     try {
       pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
@@ -647,7 +908,123 @@ export async function startRelayServer(options = {}) {
       return;
     }
     if (req.method === "GET" && pathname === "/healthz") {
-      sendJsonHttp(res, 200, { ok: true, connected: activeExt !== null });
+      sendJsonHttp(res, 200, { ok: true, connected: anyRoomConnected() });
+      return;
+    }
+    if (req.method === "POST" && pathname === "/pair/exchange") {
+      if (!isAllowedPairOrigin(req.headers.origin)) {
+        sendJsonHttp(res, 403, { ok: false, error: "forbidden_origin" });
+        return;
+      }
+      const now = Date.now();
+      pruneExpiredPairCodes(now);
+      if (pairLockoutUntil > now) {
+        const retryAfter = Math.max(
+          1,
+          Math.ceil((pairLockoutUntil - now) / 1000),
+        );
+        sendJsonHttp(
+          res,
+          429,
+          { ok: false, error: "too_many_attempts" },
+          { "Retry-After": String(retryAfter) },
+        );
+        return;
+      }
+      pairExchangeTimestamps = pairExchangeTimestamps.filter(
+        (ts) => now - ts < PAIR_RATE_WINDOW_MS,
+      );
+      if (pairExchangeTimestamps.length >= MAX_PAIR_EXCHANGE_PER_MIN) {
+        const retryAfter = Math.max(
+          1,
+          Math.ceil(
+            (PAIR_RATE_WINDOW_MS - (now - pairExchangeTimestamps[0])) / 1000,
+          ),
+        );
+        sendJsonHttp(
+          res,
+          429,
+          { ok: false, error: "rate_limited" },
+          { "Retry-After": String(retryAfter) },
+        );
+        return;
+      }
+      pairExchangeTimestamps.push(now);
+
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const extra = err.status === 413 ? { Connection: "close" } : {};
+        sendJsonHttp(
+          res,
+          err.status ?? 400,
+          { ok: false, error: err.code ?? "bad_request" },
+          extra,
+        );
+        return;
+      }
+
+      const digits = normalizePairCode(body.code);
+      if (!digits) {
+        sendJsonHttp(res, 400, { ok: false, error: "invalid_code_format" });
+        return;
+      }
+
+      const candidate = sha256(digits);
+      let matchedId = null;
+      let matchedRoom = null;
+      for (const [id, entry] of pairCodes.entries()) {
+        if (timingSafeEqual(candidate, entry.digest) && matchedId === null) {
+          matchedId = id;
+          matchedRoom = entry.room;
+        }
+      }
+
+      if (matchedId === null) {
+        pairConsecutiveFailures += 1;
+        if (pairConsecutiveFailures >= MAX_PAIR_FAILURES) {
+          pairConsecutiveFailures = 0;
+          pairLockoutUntil = now + pairLockoutMs;
+          sendJsonHttp(
+            res,
+            429,
+            { ok: false, error: "too_many_attempts" },
+            { "Retry-After": String(Math.max(1, Math.ceil(pairLockoutMs / 1000))) },
+          );
+          return;
+        }
+        sendJsonHttp(res, 401, { ok: false, error: "invalid_or_expired_code" });
+        return;
+      }
+
+      pairCodes.delete(matchedId);
+      pairConsecutiveFailures = 0;
+      const deviceToken = randomBytes(32).toString("base64url");
+      while (pairedTokens.length >= MAX_PAIRED_TOKENS) {
+        const evicted = pairedTokens.shift();
+        const evictedRoom = getRoom(evicted.room, false);
+        if (
+          evictedRoom?.activeExt &&
+          evictedRoom.activeTokenDigest &&
+          timingSafeEqual(evictedRoom.activeTokenDigest, evicted.digest)
+        ) {
+          const stale = evictedRoom.activeExt;
+          evictedRoom.activeExt = null;
+          evictedRoom.activeExtPaired = false;
+          evictedRoom.activeTokenDigest = null;
+          clearActiveTab(evictedRoom, "Token evicted");
+          stale.close(4001, "Token revoked");
+        }
+      }
+      pairedTokens.push({
+        digest: sha256(deviceToken),
+        room: matchedRoom,
+        createdAt: now,
+      });
+      getRoom(matchedRoom);
+      log(`[my-browser] paired device room=${matchedRoom}`);
+      sendJsonHttp(res, 200, { token: deviceToken, room: matchedRoom });
       return;
     }
     sendJsonHttp(res, 404, { ok: false, error: "not_found" });
@@ -671,6 +1048,7 @@ export async function startRelayServer(options = {}) {
     }
 
     let authed = false;
+    let extRoom = null;
     let countedUnauth = true;
     unauthExtCount += 1;
     const releaseUnauth = () => {
@@ -687,7 +1065,7 @@ export async function startRelayServer(options = {}) {
     }, authTimeoutMs);
 
     const handleAuthedMessage = (msg) => {
-      if (!msg || typeof msg !== "object") {
+      if (!msg || typeof msg !== "object" || !extRoom) {
         return;
       }
       if (msg.type === "ping") {
@@ -703,21 +1081,21 @@ export async function startRelayServer(options = {}) {
           typeof msg.targetId === "string" && msg.targetId.trim()
             ? msg.targetId.trim()
             : `tab-${tabId}`;
-        const prevTargetId = activeTab?.targetId ?? null;
+        const prevTargetId = extRoom.activeTab?.targetId ?? null;
         const isNewTab = prevTargetId !== targetId;
         if (prevTargetId && isNewTab) {
-          clearActiveTab("Tab switched");
+          clearActiveTab(extRoom, "Tab switched");
         }
-        activeTab = {
+        extRoom.activeTab = {
           tabId,
           targetId,
           title: typeof msg.title === "string" ? msg.title : "",
           url: typeof msg.url === "string" ? msg.url : "",
         };
         if (isNewTab) {
-          notifyTabAttached(activeTab);
+          notifyTabAttached(extRoom, extRoom.activeTab);
         } else {
-          for (const client of cdpClients) {
+          for (const client of extRoom.cdpClients) {
             if (
               client.mode === "browser" &&
               client.discoverTargets &&
@@ -727,8 +1105,8 @@ export async function startRelayServer(options = {}) {
                 method: "Target.targetInfoChanged",
                 params: {
                   targetInfo: buildTargetInfo(
-                    activeTab,
-                    hasSessionForTarget(client, activeTab.targetId),
+                    extRoom.activeTab,
+                    hasSessionForTarget(client, extRoom.activeTab.targetId),
                   ),
                 },
               });
@@ -739,17 +1117,18 @@ export async function startRelayServer(options = {}) {
       }
       if (msg.type === "detached") {
         clearActiveTab(
+          extRoom,
           typeof msg.reason === "string" ? msg.reason : "Tab detached",
         );
         return;
       }
       if (msg.type === "cdp_result") {
-        const entry = pendingCommands.get(msg.id);
+        const entry = extRoom.pendingCommands.get(msg.id);
         if (!entry) {
           return;
         }
         clearTimeout(entry.timer);
-        pendingCommands.delete(msg.id);
+        extRoom.pendingCommands.delete(msg.id);
         if (!entry.client.ws.isOpen()) {
           return;
         }
@@ -772,21 +1151,21 @@ export async function startRelayServer(options = {}) {
         return;
       }
       if (msg.type === "cdp_event" && typeof msg.method === "string") {
-        if (!activeTab) {
+        if (!extRoom.activeTab) {
           return;
         }
         const params = msg.params ?? {};
-        for (const client of cdpClients) {
+        for (const client of extRoom.cdpClients) {
           if (!client.ws.isOpen()) {
             continue;
           }
           if (client.mode === "page") {
-            if (client.targetId === activeTab.targetId) {
+            if (client.targetId === extRoom.activeTab.targetId) {
               client.ws.sendJson({ method: msg.method, params });
             }
           } else {
             for (const [sessionId, targetId] of client.sessions.entries()) {
-              if (targetId === activeTab.targetId) {
+              if (targetId === extRoom.activeTab.targetId) {
                 client.ws.sendJson({ sessionId, method: msg.method, params });
               }
             }
@@ -811,26 +1190,29 @@ export async function startRelayServer(options = {}) {
 
         if (!authed) {
           clearTimeout(authTimer);
-          if (
-            !msg ||
-            msg.type !== "auth" ||
-            !tokensEqual(msg.token, expectedDigest)
-          ) {
+          const resolved =
+            msg && msg.type === "auth" ? resolveTokenRoom(msg.token) : null;
+          if (!resolved) {
             conn.close(4001, "Unauthorized");
             return;
           }
           authed = true;
+          extRoom = getRoom(resolved.room);
           releaseUnauth();
           conn.setMaxFrameSize(maxFrameSize);
-          if (activeExt && activeExt !== conn) {
-            const stale = activeExt;
-            activeExt = null;
-            clearActiveTab("Replaced by new extension connection");
+          if (extRoom.activeExt && extRoom.activeExt !== conn) {
+            const stale = extRoom.activeExt;
+            extRoom.activeExt = null;
+            extRoom.activeExtPaired = false;
+            extRoom.activeTokenDigest = null;
+            clearActiveTab(extRoom, "Replaced by new extension connection");
             stale.close(4000, "Replaced by new connection");
           }
-          activeExt = conn;
-          conn.sendJson({ type: "auth_ok" });
-          log("[my-browser] extension authenticated");
+          extRoom.activeExt = conn;
+          extRoom.activeExtPaired = resolved.paired;
+          extRoom.activeTokenDigest = resolved.digest;
+          conn.sendJson({ type: "auth_ok", room: extRoom.id });
+          log(`[my-browser] extension authenticated room=${extRoom.id}`);
           return;
         }
 
@@ -839,10 +1221,12 @@ export async function startRelayServer(options = {}) {
       onClose: () => {
         clearTimeout(authTimer);
         releaseUnauth();
-        if (activeExt === conn) {
-          activeExt = null;
-          clearActiveTab("Browser extension disconnected");
-          log("[my-browser] extension disconnected");
+        if (extRoom && extRoom.activeExt === conn) {
+          extRoom.activeExt = null;
+          extRoom.activeExtPaired = false;
+          extRoom.activeTokenDigest = null;
+          clearActiveTab(extRoom, "Browser extension disconnected");
+          log(`[my-browser] extension disconnected room=${extRoom.id}`);
         }
       },
     });
@@ -852,7 +1236,7 @@ export async function startRelayServer(options = {}) {
     }
   });
 
-  const handleCdpCommand = (client, msg) => {
+  const handleCdpCommand = (room, client, msg) => {
     if (!msg || typeof msg !== "object") {
       return;
     }
@@ -886,12 +1270,12 @@ export async function startRelayServer(options = {}) {
     }
 
     if (method === "Target.getTargets") {
-      const targetInfos = activeTab
+      const targetInfos = room.activeTab
         ? [
             buildTargetInfo(
-              activeTab,
+              room.activeTab,
               client.mode === "page" ||
-                hasSessionForTarget(client, activeTab.targetId),
+                hasSessionForTarget(client, room.activeTab.targetId),
             ),
           ]
         : [];
@@ -901,7 +1285,10 @@ export async function startRelayServer(options = {}) {
 
     if (method === "Target.getTargetInfo") {
       const requestedId = params.targetId;
-      if (!activeTab || (requestedId && requestedId !== activeTab.targetId)) {
+      if (
+        !room.activeTab ||
+        (requestedId && requestedId !== room.activeTab.targetId)
+      ) {
         client.ws.sendJson(
           jsonRpcError(id, -32000, "Target not found.", sessionId),
         );
@@ -912,9 +1299,9 @@ export async function startRelayServer(options = {}) {
           id,
           {
             targetInfo: buildTargetInfo(
-              activeTab,
+              room.activeTab,
               client.mode === "page" ||
-                hasSessionForTarget(client, activeTab.targetId),
+                hasSessionForTarget(client, room.activeTab.targetId),
             ),
           },
           sessionId,
@@ -926,13 +1313,13 @@ export async function startRelayServer(options = {}) {
     if (method === "Target.setDiscoverTargets") {
       client.discoverTargets = Boolean(params.discover);
       client.ws.sendJson(jsonRpcResult(id, {}, sessionId));
-      if (client.discoverTargets && activeTab) {
+      if (client.discoverTargets && room.activeTab) {
         client.ws.sendJson({
           method: "Target.targetCreated",
           params: {
             targetInfo: buildTargetInfo(
-              activeTab,
-              hasSessionForTarget(client, activeTab.targetId),
+              room.activeTab,
+              hasSessionForTarget(client, room.activeTab.targetId),
             ),
           },
         });
@@ -946,15 +1333,19 @@ export async function startRelayServer(options = {}) {
       if (
         client.autoAttach &&
         client.mode === "browser" &&
-        activeTab &&
-        !hasSessionForTarget(client, activeTab.targetId)
+        room.activeTab &&
+        !hasSessionForTarget(client, room.activeTab.targetId)
       ) {
-        const newSessionId = attachClientToTarget(client, activeTab.targetId);
+        const newSessionId = attachClientToTarget(
+          room,
+          client,
+          room.activeTab.targetId,
+        );
         client.ws.sendJson({
           method: "Target.attachedToTarget",
           params: {
             sessionId: newSessionId,
-            targetInfo: buildTargetInfo(activeTab, true),
+            targetInfo: buildTargetInfo(room.activeTab, true),
             waitingForDebugger: false,
           },
         });
@@ -963,18 +1354,22 @@ export async function startRelayServer(options = {}) {
     }
 
     if (method === "Target.attachToTarget") {
-      if (!activeTab || params.targetId !== activeTab.targetId) {
+      if (!room.activeTab || params.targetId !== room.activeTab.targetId) {
         client.ws.sendJson(
           jsonRpcError(id, -32000, "No matching attached target.", sessionId),
         );
         return;
       }
-      const newSessionId = attachClientToTarget(client, activeTab.targetId);
+      const newSessionId = attachClientToTarget(
+        room,
+        client,
+        room.activeTab.targetId,
+      );
       client.ws.sendJson({
         method: "Target.attachedToTarget",
         params: {
           sessionId: newSessionId,
-          targetInfo: buildTargetInfo(activeTab, true),
+          targetInfo: buildTargetInfo(room.activeTab, true),
           waitingForDebugger: false,
         },
       });
@@ -1023,7 +1418,7 @@ export async function startRelayServer(options = {}) {
     }
 
     if (method === "Target.activateTarget") {
-      if (!activeTab || params.targetId !== activeTab.targetId) {
+      if (!room.activeTab || params.targetId !== room.activeTab.targetId) {
         client.ws.sendJson(
           jsonRpcError(id, -32000, "No matching attached target.", sessionId),
         );
@@ -1044,7 +1439,7 @@ export async function startRelayServer(options = {}) {
       return;
     }
 
-    if (!activeExt || !activeExt.isOpen() || !activeTab) {
+    if (!room.activeExt || !room.activeExt.isOpen() || !room.activeTab) {
       client.ws.sendJson(
         jsonRpcError(
           id,
@@ -1058,11 +1453,11 @@ export async function startRelayServer(options = {}) {
 
     const relayId = nextRelayCmdId++;
     const timer = setTimeout(() => {
-      const entry = pendingCommands.get(relayId);
+      const entry = room.pendingCommands.get(relayId);
       if (!entry) {
         return;
       }
-      pendingCommands.delete(relayId);
+      room.pendingCommands.delete(relayId);
       if (entry.client.ws.isOpen()) {
         entry.client.ws.sendJson(
           jsonRpcError(
@@ -1075,8 +1470,8 @@ export async function startRelayServer(options = {}) {
       }
     }, commandTimeoutMs);
 
-    pendingCommands.set(relayId, { client, id, sessionId, timer });
-    const sent = activeExt.sendJson({
+    room.pendingCommands.set(relayId, { client, id, sessionId, timer });
+    const sent = room.activeExt.sendJson({
       type: "cdp_command",
       id: relayId,
       method,
@@ -1084,7 +1479,7 @@ export async function startRelayServer(options = {}) {
     });
     if (!sent) {
       clearTimeout(timer);
-      pendingCommands.delete(relayId);
+      room.pendingCommands.delete(relayId);
       client.ws.sendJson(
         jsonRpcError(
           id,
@@ -1096,9 +1491,13 @@ export async function startRelayServer(options = {}) {
     }
   };
 
-  const cdpServer = http.createServer((req, res) => {
+  const cdpServer = http.createServer(async (req, res) => {
     if (!isAllowedCdpHost(req.headers.host)) {
       sendJsonHttp(res, 403, { error: "forbidden_host" });
+      return;
+    }
+    if (!isAllowedCdpOrigin(req.headers.origin)) {
+      sendJsonHttp(res, 403, { error: "forbidden_origin" });
       return;
     }
     let pathname = "/";
@@ -1108,23 +1507,91 @@ export async function startRelayServer(options = {}) {
       sendJsonHttp(res, 400, { error: "bad_request" });
       return;
     }
+
+    if (req.method === "POST" && pathname === "/pair/create") {
+      let body;
+      try {
+        body = await readJsonBody(req, { requireJsonContentType: true });
+      } catch (err) {
+        const extra = err.status === 413 ? { Connection: "close" } : {};
+        sendJsonHttp(res, err.status ?? 400, {
+          error: err.code ?? "bad_request",
+        }, extra);
+        return;
+      }
+      const roomId = body.room === undefined ? DEFAULT_ROOM : body.room;
+      if (!isValidRoomId(roomId)) {
+        sendJsonHttp(res, 400, { error: "invalid_room" });
+        return;
+      }
+      sendJsonHttp(res, 200, createPairCode(roomId));
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/pair/revoke") {
+      let body;
+      try {
+        body = await readJsonBody(req, { requireJsonContentType: true });
+      } catch (err) {
+        const extra = err.status === 413 ? { Connection: "close" } : {};
+        sendJsonHttp(res, err.status ?? 400, {
+          error: err.code ?? "bad_request",
+        }, extra);
+        return;
+      }
+      const roomId = body.room === undefined ? DEFAULT_ROOM : body.room;
+      if (!isValidRoomId(roomId)) {
+        sendJsonHttp(res, 400, { error: "invalid_room" });
+        return;
+      }
+      sendJsonHttp(res, 200, revokeRoom(roomId));
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/rooms") {
+      const list = [];
+      for (const room of rooms.values()) {
+        list.push({
+          room: room.id,
+          connected: room.activeExt !== null,
+          tab: room.activeTab
+            ? {
+                targetId: room.activeTab.targetId,
+                title: room.activeTab.title,
+                url: room.activeTab.url,
+              }
+            : null,
+        });
+      }
+      sendJsonHttp(res, 200, { rooms: list });
+      return;
+    }
+
+    const route = parseCdpRoute(pathname);
+    if (route.error) {
+      sendJsonHttp(res, route.error, {
+        error: route.error === 400 ? "bad_request" : "not_found",
+      });
+      return;
+    }
+    const room = getRoom(route.room, false);
     const actualPort = cdpServer.address()?.port ?? cdpPort;
 
-    if (req.method === "GET" && pathname === "/json/version") {
+    if (req.method === "GET" && route.subpath === "/json/version") {
       sendJsonHttp(res, 200, {
         Browser: "Chrome/Relay",
         "Protocol-Version": "1.3",
         "User-Agent": "MyBrowserRelay/1.0",
-        webSocketDebuggerUrl: `ws://127.0.0.1:${actualPort}/devtools/browser/relay`,
+        webSocketDebuggerUrl: `ws://127.0.0.1:${actualPort}${route.prefix}/devtools/browser/relay`,
       });
       return;
     }
 
     if (
       req.method === "GET" &&
-      (pathname === "/json/list" || pathname === "/json")
+      (route.subpath === "/json/list" || route.subpath === "/json")
     ) {
-      if (!activeTab) {
+      if (!room?.activeTab) {
         sendJsonHttp(res, 200, []);
         return;
       }
@@ -1132,12 +1599,12 @@ export async function startRelayServer(options = {}) {
         {
           description: "",
           devtoolsFrontendUrl: "",
-          id: activeTab.targetId,
-          targetId: activeTab.targetId,
-          title: activeTab.title,
+          id: room.activeTab.targetId,
+          targetId: room.activeTab.targetId,
+          title: room.activeTab.title,
           type: "page",
-          url: activeTab.url,
-          webSocketDebuggerUrl: `ws://127.0.0.1:${actualPort}/devtools/page/${encodeURIComponent(activeTab.targetId)}`,
+          url: room.activeTab.url,
+          webSocketDebuggerUrl: `ws://127.0.0.1:${actualPort}${route.prefix}/devtools/page/${encodeURIComponent(room.activeTab.targetId)}`,
         },
       ]);
       return;
@@ -1163,21 +1630,34 @@ export async function startRelayServer(options = {}) {
       return;
     }
 
+    const route = parseCdpRoute(pathname);
+    if (route.error) {
+      rejectUpgrade(
+        socket,
+        route.error,
+        route.error === 400 ? "Bad Request" : "Not Found",
+      );
+      return;
+    }
+
     let mode = null;
     let targetId = null;
-    if (pathname === "/devtools/browser/relay") {
+    let room = null;
+    if (route.subpath === "/devtools/browser/relay") {
       mode = "browser";
-    } else if (pathname.startsWith("/devtools/page/")) {
+      room = getRoom(route.room);
+    } else if (route.subpath.startsWith("/devtools/page/")) {
       let requested;
       try {
         requested = decodeURIComponent(
-          pathname.slice("/devtools/page/".length),
+          route.subpath.slice("/devtools/page/".length),
         );
       } catch {
         rejectUpgrade(socket, 400, "Bad Request");
         return;
       }
-      if (!activeTab || requested !== activeTab.targetId) {
+      room = getRoom(route.room, false);
+      if (!room?.activeTab || requested !== room.activeTab.targetId) {
         rejectUpgrade(socket, 404, "Not Found");
         return;
       }
@@ -1206,21 +1686,21 @@ export async function startRelayServer(options = {}) {
         } catch {
           return;
         }
-        handleCdpCommand(client, msg);
+        handleCdpCommand(room, client, msg);
       },
       onClose: () => {
-        cdpClients.delete(client);
-        for (const [relayId, entry] of pendingCommands.entries()) {
+        room.cdpClients.delete(client);
+        for (const [relayId, entry] of room.pendingCommands.entries()) {
           if (entry.client === client) {
             clearTimeout(entry.timer);
-            pendingCommands.delete(relayId);
+            room.pendingCommands.delete(relayId);
           }
         }
       },
     });
     if (conn) {
       client.ws = conn;
-      cdpClients.add(client);
+      room.cdpClients.add(client);
     }
   });
 
@@ -1250,15 +1730,18 @@ export async function startRelayServer(options = {}) {
       return;
     }
     closing = true;
-    clearActiveTab("Relay shutting down");
-    if (activeExt) {
-      activeExt.close(1001, "Server shutting down");
-      activeExt = null;
+    for (const room of rooms.values()) {
+      clearActiveTab(room, "Relay shutting down");
+      if (room.activeExt) {
+        room.activeExt.close(1001, "Server shutting down");
+        room.activeExt = null;
+        room.activeExtPaired = false;
+      }
+      for (const client of room.cdpClients) {
+        client.ws.close(1001, "Server shutting down");
+      }
+      room.cdpClients.clear();
     }
-    for (const client of cdpClients) {
-      client.ws.close(1001, "Server shutting down");
-    }
-    cdpClients.clear();
     await Promise.all([
       new Promise((resolve) => {
         extServer.close(() => resolve());
@@ -1274,6 +1757,8 @@ export async function startRelayServer(options = {}) {
   return {
     extPort: resolvedExtPort,
     cdpPort: resolvedCdpPort,
+    createPairCode,
+    revokeRoom,
     close,
   };
 }
@@ -1283,12 +1768,21 @@ const isMain =
   import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isMain) {
+  const pairMode =
+    process.argv.slice(2).includes("--pair") ||
+    process.env.RELAY_PAIR_MODE === "1";
   let server;
   try {
-    server = await startRelayServer();
+    server = await startRelayServer({ pairMode });
     process.stdout.write(
       `[my-browser] listening ext=127.0.0.1:${server.extPort} cdp=127.0.0.1:${server.cdpPort}\n`,
     );
+    if (pairMode) {
+      const pair = server.createPairCode(DEFAULT_ROOM);
+      process.stdout.write(
+        `[my-browser] pairing code: ${pair.code} (room=${pair.room}, expires in ${Math.round(pair.expiresInMs / 1000)}s)\n`,
+      );
+    }
   } catch (err) {
     process.stderr.write(
       `[my-browser] startup failed: ${err instanceof Error ? err.message : String(err)}\n`,
