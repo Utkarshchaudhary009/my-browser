@@ -466,7 +466,7 @@ describe("CDP hardening", () => {
 });
 
 describe("CDP round-trip & disconnect safety", () => {
-  test("full browser-level CDP attach, command forward, event forward, createTarget error", async () => {
+  test("full browser-level CDP attach, command forward, event forward, createTarget navigation", async () => {
     const srv = await startTestServer();
     const ext = await connectRawWs(srv.extPort, "/ext");
     ext.sendJson({ type: "auth", token: TEST_TOKEN });
@@ -512,10 +512,25 @@ describe("CDP round-trip & disconnect safety", () => {
     assert.equal(attachRes.id, 3);
     assert.equal(attachRes.result.sessionId, sessionId);
 
-    cdp.sendJson({ id: 4, method: "Target.createTarget", params: { url: "https://example.com" } });
-    const createErr = await cdp.nextJson();
-    assert.equal(createErr.id, 4);
-    assert.match(createErr.error.message, /Single-tab relay mode/);
+    cdp.sendJson({ id: 4, method: "Target.createTarget", params: { url: "about:blank" } });
+    const createBlank = await cdp.nextJson();
+    assert.equal(createBlank.id, 4);
+    assert.equal(createBlank.result.targetId, "tab-42");
+
+    cdp.sendJson({ id: 41, method: "Target.createTarget", params: { url: "https://example.com" } });
+    const navFwd = await ext.nextJson();
+    assert.equal(navFwd.type, "cdp_command");
+    assert.equal(navFwd.method, "Page.navigate");
+    assert.equal(navFwd.params.url, "https://example.com");
+    ext.sendJson({ type: "cdp_result", id: navFwd.id, result: { frameId: "f1" } });
+    const createNav = await cdp.nextJson();
+    assert.equal(createNav.id, 41);
+    assert.equal(createNav.result.targetId, "tab-42");
+
+    cdp.sendJson({ id: 42, method: "Target.createTarget", params: { url: "file:///etc/passwd" } });
+    const createBad = await cdp.nextJson();
+    assert.equal(createBad.id, 42);
+    assert.match(createBad.error.message, /only http:\/\/ and https:\/\//i);
 
     cdp.sendJson({
       id: 5,

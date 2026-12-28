@@ -79,6 +79,7 @@ The unprefixed CDP routes (`/json/version`, `/json/list`, `/devtools/browser/rel
 - **Strict host pinning:** the extension validates both discovery results and direct relay URLs against `https://*.trycloudflare.com` before exchanging codes, opening `wss://`, or sending tokens.
 - **Loopback CDP & admin:** port `9222` (CDP, `/pair/create`, `/pair/revoke`, `/rooms`) binds strictly to `127.0.0.1` with `Host`/`Origin` checks and is never exposed through `cloudflared`.
 - **Tab-scoped opt-in:** nothing leaves Chrome unless you click the icon on a tab; Chrome shows its native debugging banner with a one-click Cancel kill switch.
+- **Single-tab `agent-browser` compatibility:** `Target.createTarget` reuses the shared tab (returning its `targetId` directly for `about:blank`/empty URLs, or forwarding `Page.navigate` for `http://`/`https://` URLs; other schemes are rejected).
 - **Why not phone browsers:** mobile Chrome/Safari do not support the `chrome.debugger` extension API.
 
 ## Running on any runner

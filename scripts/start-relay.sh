@@ -99,7 +99,7 @@ for _ in $(seq 1 40); do
   if ! kill -0 "$CF_PID" 2>/dev/null; then
     break
   fi
-  TUNNEL_HOST="$(grep -oE 'https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.trycloudflare\.com' "${STATE_DIR}/cloudflared.log" | grep -viE '^https://api\.trycloudflare\.com$' | head -n 1 || true)"
+  TUNNEL_HOST="$(grep -oE 'https://[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.trycloudflare\.com' "${STATE_DIR}/cloudflared.log" | grep -viE '^https://api\.trycloudflare\.com$' | head -n 1 || true)"
   if [ -n "$TUNNEL_HOST" ]; then
     break
   fi

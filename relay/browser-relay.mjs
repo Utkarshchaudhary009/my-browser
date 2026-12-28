@@ -1144,8 +1144,11 @@ export async function startRelayServer(options = {}) {
             ),
           );
         } else {
+          const resultPayload = entry.mapResult
+            ? entry.mapResult(msg.result ?? {})
+            : (msg.result ?? {});
           entry.client.ws.sendJson(
-            jsonRpcResult(entry.id, msg.result ?? {}, entry.sessionId),
+            jsonRpcResult(entry.id, resultPayload, entry.sessionId),
           );
         }
         return;
@@ -1394,14 +1397,93 @@ export async function startRelayServer(options = {}) {
     }
 
     if (method === "Target.createTarget") {
-      client.ws.sendJson(
-        jsonRpcError(
-          id,
-          -32000,
-          "Single-tab relay mode: Target.createTarget is not supported. Share a tab from the My Browser extension.",
-          sessionId,
-        ),
-      );
+      if (!room.activeExt || !room.activeExt.isOpen() || !room.activeTab) {
+        client.ws.sendJson(
+          jsonRpcError(
+            id,
+            -32000,
+            "Single-tab relay mode: no browser tab is connected. Share a tab from the My Browser extension.",
+            sessionId,
+          ),
+        );
+        return;
+      }
+      const requestedUrl =
+        typeof params.url === "string" ? params.url.trim() : "";
+      if (
+        !requestedUrl ||
+        requestedUrl === "about:blank" ||
+        requestedUrl === room.activeTab.url
+      ) {
+        client.ws.sendJson(
+          jsonRpcResult(id, { targetId: room.activeTab.targetId }, sessionId),
+        );
+        return;
+      }
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(requestedUrl);
+      } catch {
+        client.ws.sendJson(
+          jsonRpcError(id, -32000, "Invalid target URL.", sessionId),
+        );
+        return;
+      }
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        client.ws.sendJson(
+          jsonRpcError(
+            id,
+            -32000,
+            "Single-tab relay mode: only http:// and https:// target URLs are allowed.",
+            sessionId,
+          ),
+        );
+        return;
+      }
+      const navRelayId = nextRelayCmdId++;
+      const targetId = room.activeTab.targetId;
+      const timer = setTimeout(() => {
+        const entry = room.pendingCommands.get(navRelayId);
+        if (!entry) {
+          return;
+        }
+        room.pendingCommands.delete(navRelayId);
+        if (entry.client.ws.isOpen()) {
+          entry.client.ws.sendJson(
+            jsonRpcError(
+              entry.id,
+              -32000,
+              `CDP command timed out after ${commandTimeoutMs}ms: Target.createTarget`,
+              entry.sessionId,
+            ),
+          );
+        }
+      }, commandTimeoutMs);
+      room.pendingCommands.set(navRelayId, {
+        client,
+        id,
+        sessionId,
+        timer,
+        mapResult: () => ({ targetId }),
+      });
+      const sent = room.activeExt.sendJson({
+        type: "cdp_command",
+        id: navRelayId,
+        method: "Page.navigate",
+        params: { url: requestedUrl },
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        room.pendingCommands.delete(navRelayId);
+        client.ws.sendJson(
+          jsonRpcError(
+            id,
+            -32000,
+            "Browser extension connection is not writable.",
+            sessionId,
+          ),
+        );
+      }
       return;
     }
 
