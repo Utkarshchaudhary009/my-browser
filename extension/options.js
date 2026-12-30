@@ -1,4 +1,8 @@
 const Updater = globalThis.MyBrowserUpdater;
+const HAS_EXTENSION_RUNTIME =
+  typeof chrome !== "undefined" &&
+  Boolean(chrome?.runtime?.sendMessage) &&
+  Boolean(chrome?.storage?.local);
 
 const DEFAULT_DISCOVERY_URL =
   "https://tubelens-neon.vercel.app/api/v1/tunnel-url?name=my-browser";
@@ -7,8 +11,15 @@ const TUNNEL_HOST_RE =
 const PAIR_CODE_RE = /^\d{6}$/;
 const MIN_TOKEN_LENGTH = 16;
 
+const pageSubtitle = document.getElementById("pageSubtitle");
+const unpairedCard = document.getElementById("unpairedCard");
 const pairedCard = document.getElementById("pairedCard");
-const pairedSummary = document.getElementById("pairedSummary");
+const pairedTitle = document.getElementById("pairedTitle");
+const pairedMeta = document.getElementById("pairedMeta");
+const toggleRePairBtn = document.getElementById("toggleRePairBtn");
+const rePairRow = document.getElementById("rePairRow");
+const rePairCodeInput = document.getElementById("rePairCode");
+const rePairBtn = document.getElementById("rePairBtn");
 const unpairBtn = document.getElementById("unpair");
 const pairCodeInput = document.getElementById("pairCode");
 const pairTargetInput = document.getElementById("pairTarget");
@@ -21,24 +32,27 @@ const statusEl = document.getElementById("status");
 const versionBadge = document.getElementById("versionBadge");
 const helperBadge = document.getElementById("helperBadge");
 const updateSummary = document.getElementById("updateSummary");
-const updateNotes = document.getElementById("updateNotes");
-const updatedBanner = document.getElementById("updatedBanner");
-const updatedBannerText = document.getElementById("updatedBannerText");
-const dismissUpdatedBtn = document.getElementById("dismissUpdatedBtn");
+const updateBanner = document.getElementById("updateBanner");
+const updateSpinner = document.getElementById("updateSpinner");
+const updateBannerTitle = document.getElementById("updateBannerTitle");
+const updateBannerSub = document.getElementById("updateBannerSub");
 const autoUpdateToggle = document.getElementById("autoUpdateToggle");
 const checkUpdateBtn = document.getElementById("checkUpdateBtn");
 const applyUpdateBtn = document.getElementById("applyUpdateBtn");
+const dismissUpdatedBtn = document.getElementById("dismissUpdatedBtn");
 const copySetupBtn = document.getElementById("copySetupBtn");
 const updateStatusEl = document.getElementById("updateStatus");
 
+let autoUpdateEnabled = true;
+
 function setStatus(text, kind = "") {
   statusEl.textContent = text;
-  statusEl.className = kind;
+  statusEl.className = kind ? `status-line ${kind}` : "status-line";
 }
 
 function setUpdateStatus(text, kind = "") {
   updateStatusEl.textContent = text;
-  updateStatusEl.className = kind;
+  updateStatusEl.className = kind ? `status-line card-status ${kind}` : "status-line card-status";
 }
 
 function setUpdateBusy(busy) {
@@ -49,10 +63,13 @@ function setUpdateBusy(busy) {
 }
 
 function getManifestVersion() {
+  if (!HAS_EXTENSION_RUNTIME) {
+    return "0.3.0";
+  }
   try {
-    return chrome.runtime.getManifest().version || "0.0.0";
+    return chrome.runtime.getManifest().version || "0.3.0";
   } catch {
-    return "0.0.0";
+    return "0.3.0";
   }
 }
 
@@ -75,66 +92,112 @@ function renderUpdateState(rawInfo) {
     helperAvailable: info.helperAvailable,
     signed: info.signed,
   });
+
   versionBadge.textContent = `v${info.currentVersion}`;
   if (action === "update") {
-    helperBadge.textContent = "1-click updates enabled";
-    helperBadge.className = "badge";
+    helperBadge.textContent = "Update helper ready";
+    helperBadge.className = "badge mint";
   } else if (info.helperAvailable) {
-    helperBadge.textContent = "Unsigned — manual download";
-    helperBadge.className = "badge neutral";
+    helperBadge.textContent = "Unsigned, manual download";
+    helperBadge.className = "badge amber";
   } else {
-    helperBadge.textContent = "Manual ZIP mode";
+    helperBadge.textContent = "No update helper";
     helperBadge.className = "badge neutral";
   }
-  autoUpdateToggle.checked = info.autoUpdate !== false;
 
-  updateNotes.hidden = true;
-  updateNotes.textContent = "";
-  updatedBanner.hidden = true;
-  updatedBannerText.textContent = "";
+  autoUpdateEnabled = info.autoUpdate !== false;
+  autoUpdateToggle.setAttribute("aria-checked", autoUpdateEnabled ? "true" : "false");
+
+  updateSummary.hidden = true;
+  updateBanner.hidden = true;
+  updateSpinner.hidden = true;
   applyUpdateBtn.hidden = true;
-  updateSummary.className = "update-summary";
+  dismissUpdatedBtn.hidden = true;
+  updateBannerSub.textContent = "";
 
   if (info.state === "updating") {
-    updateSummary.textContent = info.latestVersion
-      ? `Updating to v${info.latestVersion}...`
-      : "Installing update...";
+    updateBanner.hidden = false;
+    updateBanner.className = "update-banner";
+    updateSpinner.hidden = false;
+    updateBannerTitle.textContent = "Verifying the signature and reloading the extension...";
+    updateBannerSub.textContent = info.latestVersion
+      ? `Version ${info.latestVersion}`
+      : "";
     return;
   }
 
   if (info.state === "available" && info.latestVersion) {
-    updateSummary.textContent =
-      action === "update"
-        ? `Update v${info.latestVersion} is ready to install.`
-        : `Update v${info.latestVersion} is available (manual ZIP download).`;
-    if (info.notes) {
-      updateNotes.textContent = info.notes;
-      updateNotes.hidden = false;
+    updateBanner.hidden = false;
+    if (action === "update") {
+      updateBanner.className = "update-banner";
+      updateBannerTitle.textContent = `Update from v${info.currentVersion} to v${info.latestVersion}`;
+      updateBannerSub.textContent =
+        info.notes || "It keeps your settings and waits to reload while you share a tab.";
+      applyUpdateBtn.className = "btn primary sm";
+      applyUpdateBtn.textContent = "Update now";
+      applyUpdateBtn.hidden = false;
+      return;
     }
-    applyUpdateBtn.textContent = action === "update" ? "Update now" : "Download";
+
+    if (info.helperAvailable) {
+      updateBanner.className = "update-banner amber";
+      updateBannerTitle.textContent = `Unsigned update from v${info.currentVersion} to v${info.latestVersion}`;
+      updateBannerSub.textContent =
+        "The update helper refuses unsigned installs. Download the ZIP file to update manually.";
+      applyUpdateBtn.className = "btn light sm";
+      applyUpdateBtn.textContent = "Download";
+      applyUpdateBtn.hidden = false;
+      return;
+    }
+
+    updateBanner.className = "update-banner neutral";
+    updateBannerTitle.textContent = `Update from v${info.currentVersion} to v${info.latestVersion}`;
+    updateBannerSub.textContent =
+      "Install the update helper once to apply signed updates from this page.";
+    applyUpdateBtn.className = "btn dark sm";
+    applyUpdateBtn.textContent = "Download";
     applyUpdateBtn.hidden = false;
     return;
   }
 
   if (info.state === "error") {
-    updateSummary.textContent = info.error || "Could not check for updates.";
-    updateSummary.className = "update-summary err";
+    updateBanner.hidden = false;
+    updateBanner.className = "update-banner rose";
+    updateBannerTitle.textContent = "Update check failed";
+    updateBannerSub.textContent =
+      info.error || "My Browser could not reach GitHub Releases. Try again when you are back online.";
     return;
   }
 
   if (info.state === "updated" || info.justUpdatedTo) {
     const targetVersion = info.justUpdatedTo || info.currentVersion;
-    updateSummary.textContent = `You're running v${info.currentVersion}.`;
-    updatedBannerText.textContent = `Updated to v${targetVersion}`;
-    updatedBanner.hidden = false;
+    updateBanner.hidden = false;
+    updateBanner.className = "update-banner mint";
+    updateBannerTitle.textContent = `Updated to v${targetVersion}`;
+    updateBannerSub.textContent =
+      "The update kept your pairing token and settings.";
+    dismissUpdatedBtn.hidden = false;
     return;
   }
 
-  updateSummary.textContent = `You're up to date (v${info.currentVersion}).`;
+  updateSummary.hidden = false;
+  updateSummary.textContent = `v${info.currentVersion} is the latest version. My Browser checks for updates every 6 hours.`;
 }
 
 async function loadUpdateStatus() {
+  if (!HAS_EXTENSION_RUNTIME) {
+    renderUpdateState({
+      state: "idle",
+      helperAvailable: false,
+      signed: false,
+      autoUpdate: true,
+    });
+    setUpdateStatus("Opened outside Chrome. Load the extension folder to check for updates.");
+    return;
+  }
+
   versionBadge.textContent = `v${getManifestVersion()}`;
+  updateSummary.hidden = false;
   updateSummary.textContent = "Loading update status...";
   setUpdateBusy(true);
   try {
@@ -145,10 +208,13 @@ async function loadUpdateStatus() {
     renderUpdateState(res.updateInfo);
     setUpdateStatus("");
   } catch (err) {
-    updateSummary.textContent =
-      err instanceof Error ? err.message : String(err);
-    updateSummary.className = "update-summary err";
-    helperBadge.textContent = "Manual ZIP mode";
+    renderUpdateState({
+      state: "error",
+      helperAvailable: false,
+      signed: false,
+      autoUpdate: autoUpdateEnabled,
+      error: err instanceof Error ? err.message : String(err),
+    });
   } finally {
     setUpdateBusy(false);
   }
@@ -186,6 +252,7 @@ function isValidTunnelHost(raw) {
 
 function setBusy(busy) {
   pairBtn.disabled = busy;
+  rePairBtn.disabled = busy;
   unpairBtn.disabled = busy;
   saveBtn.disabled = busy;
   testBtn.disabled = busy;
@@ -196,17 +263,25 @@ function renderPairedState(stored) {
     typeof stored.token === "string" &&
     stored.token.trim().length >= MIN_TOKEN_LENGTH &&
     stored.token === stored.token.trim();
+
   if (!hasToken) {
     pairedCard.hidden = true;
-    pairedSummary.textContent = "";
+    unpairedCard.hidden = false;
+    rePairRow.hidden = true;
+    toggleRePairBtn.textContent = "Use a new pairing code";
+    pageSubtitle.textContent = "Pair once to connect this browser.";
     return;
   }
+
   const room = stored.room || "default";
   const target = stored.directRelayUrl
-    ? `direct relay (${stored.directRelayUrl})`
-    : "auto-discovery";
-  pairedSummary.textContent = ` Room "${room}" via ${target}.`;
+    ? `Direct relay: ${stored.directRelayUrl}`
+    : "Auto-discovery";
+  pairedTitle.textContent = `Room "${room}"`;
+  pairedMeta.textContent = target;
+  unpairedCard.hidden = true;
   pairedCard.hidden = false;
+  pageSubtitle.textContent = "This browser is paired and ready to share tabs.";
 }
 
 async function resolveRelayOrigin(rawTarget) {
@@ -233,12 +308,19 @@ async function resolveRelayOrigin(rawTarget) {
   }
   const normalized = String(rawUrl).trim().replace(/\/+$/, "");
   if (!isValidTunnelHost(normalized)) {
-    throw new Error("Discovery URL returned an unexpected host (rejected).");
+    throw new Error("Discovery URL returned an unexpected host.");
   }
   return { origin: normalized, direct: false };
 }
 
 async function loadSettings() {
+  if (!HAS_EXTENSION_RUNTIME) {
+    discoveryInput.value = DEFAULT_DISCOVERY_URL;
+    pairTargetInput.value = DEFAULT_DISCOVERY_URL;
+    renderPairedState({});
+    return;
+  }
+
   const stored = await chrome.storage.local.get([
     "discoveryUrl",
     "directRelayUrl",
@@ -252,14 +334,18 @@ async function loadSettings() {
   renderPairedState(stored);
 }
 
-pairBtn.addEventListener("click", async () => {
-  const digits = pairCodeInput.value.replace(/[\s-]/g, "");
+async function performPair(rawCode, rawTarget) {
+  if (!HAS_EXTENSION_RUNTIME) {
+    setStatus("Open this page inside Chrome to pair.", "err");
+    return;
+  }
+  const digits = rawCode.replace(/[\s-]/g, "");
   if (!PAIR_CODE_RE.test(digits)) {
-    setStatus("Enter the 6-digit pairing code (e.g. 482-910).", "err");
+    setStatus("Enter the 6-digit pairing code from your relay.", "err");
     return;
   }
 
-  const target = pairTargetInput.value.trim() || DEFAULT_DISCOVERY_URL;
+  const target = rawTarget.trim() || DEFAULT_DISCOVERY_URL;
   setBusy(true);
   setStatus("Pairing with relay...");
 
@@ -276,13 +362,13 @@ pairBtn.addEventListener("click", async () => {
     if (!res.ok) {
       if (res.status === 429) {
         setStatus(
-          "Too many tries — generate a fresh pairing code and wait a minute.",
+          "Too many tries. Generate a new pairing code and wait a minute.",
           "err",
         );
       } else if (res.status === 401) {
-        setStatus("Code is wrong or expired. Ask your runner for a new one.", "err");
+        setStatus("The pairing code is wrong or expired. Generate a new code.", "err");
       } else {
-        setStatus(`Pairing failed (HTTP ${res.status}).`, "err");
+        setStatus(`Pairing failed with HTTP ${res.status}.`, "err");
       }
       return;
     }
@@ -316,10 +402,13 @@ pairBtn.addEventListener("click", async () => {
     await chrome.storage.local.set(nextState);
     discoveryInput.value = nextState.discoveryUrl;
     pairCodeInput.value = "";
+    rePairCodeInput.value = "";
+    rePairRow.hidden = true;
+    toggleRePairBtn.textContent = "Use a new pairing code";
     tokenInput.value = data.token;
     renderPairedState(nextState);
     setStatus(
-      `Paired to room "${room}". Click the My Browser icon on any tab to share it.`,
+      `Paired to room "${room}". Click the extension icon on any tab to share it.`,
       "ok",
     );
   } catch (err) {
@@ -330,9 +419,29 @@ pairBtn.addEventListener("click", async () => {
   } finally {
     setBusy(false);
   }
+}
+
+pairBtn.addEventListener("click", () => {
+  void performPair(pairCodeInput.value, pairTargetInput.value);
+});
+
+rePairBtn.addEventListener("click", () => {
+  void performPair(rePairCodeInput.value, pairTargetInput.value || discoveryInput.value);
+});
+
+toggleRePairBtn.addEventListener("click", () => {
+  const show = rePairRow.hidden;
+  rePairRow.hidden = !show;
+  toggleRePairBtn.textContent = show ? "Cancel" : "Use a new pairing code";
+  if (show) {
+    rePairCodeInput.focus();
+  }
 });
 
 unpairBtn.addEventListener("click", async () => {
+  if (!HAS_EXTENSION_RUNTIME) {
+    return;
+  }
   await chrome.storage.local.remove(["token", "room", "directRelayUrl"]);
   tokenInput.value = "";
   pairTargetInput.value = discoveryInput.value.trim() || DEFAULT_DISCOVERY_URL;
@@ -341,6 +450,10 @@ unpairBtn.addEventListener("click", async () => {
 });
 
 saveBtn.addEventListener("click", async () => {
+  if (!HAS_EXTENSION_RUNTIME) {
+    setStatus("Open this page inside Chrome to save settings.", "err");
+    return;
+  }
   const discoveryUrl = discoveryInput.value.trim() || DEFAULT_DISCOVERY_URL;
   const token = tokenInput.value;
 
@@ -379,7 +492,7 @@ testBtn.addEventListener("click", async () => {
   setStatus("Checking discovery URL...");
   try {
     const resolved = await resolveRelayOrigin(discoveryUrl);
-    setStatus(`OK — live relay host: ${resolved.origin}`, "ok");
+    setStatus(`Live relay host: ${resolved.origin}`, "ok");
   } catch (err) {
     setStatus(
       `Discovery check failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -391,7 +504,12 @@ testBtn.addEventListener("click", async () => {
 });
 
 checkUpdateBtn.addEventListener("click", async () => {
+  if (!HAS_EXTENSION_RUNTIME) {
+    setUpdateStatus("Open this page inside Chrome to check for updates.", "err");
+    return;
+  }
   setUpdateBusy(true);
+  checkUpdateBtn.textContent = "Checking...";
   setUpdateStatus("Checking for updates...");
   try {
     const res = await sendRuntimeMessage({ type: "check_update" });
@@ -404,7 +522,7 @@ checkUpdateBtn.addEventListener("click", async () => {
     } else if (res.updateInfo?.state === "error") {
       setUpdateStatus(res.updateInfo.error || "Update check failed.", "err");
     } else {
-      setUpdateStatus("You're on the latest version.", "ok");
+      setUpdateStatus("You are on the latest version.", "ok");
     }
   } catch (err) {
     setUpdateStatus(
@@ -412,11 +530,16 @@ checkUpdateBtn.addEventListener("click", async () => {
       "err",
     );
   } finally {
+    checkUpdateBtn.textContent = "Check updates";
     setUpdateBusy(false);
   }
 });
 
 applyUpdateBtn.addEventListener("click", async () => {
+  if (!HAS_EXTENSION_RUNTIME) {
+    setUpdateStatus("Open this page inside Chrome to update.", "err");
+    return;
+  }
   setUpdateBusy(true);
   setUpdateStatus("Starting update...");
   try {
@@ -439,7 +562,7 @@ applyUpdateBtn.addEventListener("click", async () => {
       setUpdateStatus("Opened release ZIP download in a new tab.", "ok");
       return;
     }
-    setUpdateStatus("You're already up to date.", "ok");
+    setUpdateStatus("You are already up to date.", "ok");
   } catch (err) {
     setUpdateStatus(
       `Update failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -450,8 +573,13 @@ applyUpdateBtn.addEventListener("click", async () => {
   }
 });
 
-autoUpdateToggle.addEventListener("change", async () => {
-  const enabled = autoUpdateToggle.checked;
+autoUpdateToggle.addEventListener("click", async () => {
+  const enabled = autoUpdateToggle.getAttribute("aria-checked") !== "true";
+  if (!HAS_EXTENSION_RUNTIME) {
+    autoUpdateToggle.setAttribute("aria-checked", enabled ? "true" : "false");
+    setUpdateStatus("Open this page inside Chrome to save this setting.");
+    return;
+  }
   setUpdateBusy(true);
   try {
     const res = await sendRuntimeMessage({
@@ -469,7 +597,7 @@ autoUpdateToggle.addEventListener("change", async () => {
       "ok",
     );
   } catch (err) {
-    autoUpdateToggle.checked = !enabled;
+    autoUpdateToggle.setAttribute("aria-checked", enabled ? "false" : "true");
     setUpdateStatus(
       err instanceof Error ? err.message : String(err),
       "err",
@@ -480,6 +608,9 @@ autoUpdateToggle.addEventListener("change", async () => {
 });
 
 dismissUpdatedBtn.addEventListener("click", async () => {
+  if (!HAS_EXTENSION_RUNTIME) {
+    return;
+  }
   setUpdateBusy(true);
   try {
     const res = await sendRuntimeMessage({
@@ -504,7 +635,11 @@ copySetupBtn.addEventListener("click", async () => {
   const cmd = Updater.getInstallCommand(navigator.userAgent);
   try {
     await navigator.clipboard.writeText(cmd);
+    copySetupBtn.textContent = "Copied setup command";
     setUpdateStatus("Setup command copied to clipboard.", "ok");
+    setTimeout(() => {
+      copySetupBtn.textContent = "Copy setup command";
+    }, 1500);
   } catch {
     setUpdateStatus(`Copy failed. Run manually: ${cmd}`, "err");
   }

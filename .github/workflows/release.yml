@@ -29,6 +29,7 @@ jobs:
           node -e 'JSON.parse(require("node:fs").readFileSync("extension/manifest.json", "utf8"))'
           node --check extension/updater.js
           node --check extension/background.js
+          node --check extension/popup.js
           node --check extension/options.js
           node --check scripts/generate-update-keys.mjs
           node --check scripts/sign-update.mjs
@@ -51,7 +52,7 @@ jobs:
       - name: Package Chrome extension ZIP
         run: |
           rm -rf dist && mkdir -p dist/my-browser-extension/icons
-          cp extension/manifest.json extension/updater.js extension/background.js extension/options.html extension/options.js dist/my-browser-extension/
+          cp extension/manifest.json extension/updater.js extension/background.js extension/shared.css extension/popup.html extension/popup.js extension/options.html extension/options.js dist/my-browser-extension/
           cp extension/icons/icon16.png extension/icons/icon48.png extension/icons/icon128.png dist/my-browser-extension/icons/
           (cd dist && zip -r my-browser-extension.zip my-browser-extension)
       - name: Generate signed update manifest

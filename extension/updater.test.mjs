@@ -36,6 +36,7 @@ function loadBackgroundHarness({
       sendNativeMessage: (_host, payload, cb) => {
         onNativeMessage(payload, cb);
       },
+      sendMessage: async () => {},
       openOptionsPage: () => {},
       onMessage: { addListener: (fn) => messageListeners.push(fn) },
       onInstalled: { addListener: () => {} },
@@ -81,6 +82,7 @@ function loadBackgroundHarness({
     },
     tabs: {
       create: async () => ({}),
+      query: async () => [{ id: 10, title: "Example", url: "https://example.com" }],
       onRemoved: { addListener: () => {} },
     },
   };
@@ -446,5 +448,38 @@ describe("background updater lifecycle", () => {
     const skipped = await harness.run("checkForUpdates({ triggerAuto: false })");
     assert.equal(skipped.state, "available");
     assert.equal(skipped.autoUpdate, false);
+  });
+
+  it("serves popup status and stops sharing cleanly through runtime messages", async () => {
+    const harness = loadBackgroundHarness({
+      initialStorage: {
+        token: "0123456789abcdef",
+        room: "studio",
+        updateInfo: {
+          state: "available",
+          latestVersion: "0.5.0",
+          helperAvailable: true,
+          signed: true,
+          autoUpdate: true,
+        },
+        autoUpdate: true,
+      },
+    });
+
+    const initial = await harness.sendMessage({ type: "get_popup_status" });
+    assert.equal(initial.ok, true);
+    assert.equal(initial.paired, true);
+    assert.equal(initial.state, "idle");
+    assert.equal(initial.room, "studio");
+    assert.equal(initial.updateInfo.latestVersion, "0.5.0");
+
+    harness.run("activeTabId = 10; activeSocket = {}; isAuthed = true; activeTabInfo = { title: 'Docs', url: 'https://example.com' };");
+    const sharing = await harness.sendMessage({ type: "get_popup_status" });
+    assert.equal(sharing.state, "sharing");
+    assert.equal(sharing.tabUrl, "https://example.com");
+
+    const stopped = await harness.sendMessage({ type: "stop_sharing" });
+    assert.equal(stopped.ok, true);
+    assert.equal(stopped.popupStatus.state, "idle");
   });
 });

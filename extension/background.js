@@ -22,6 +22,7 @@ let keepaliveTimer = null;
 let connectSeq = 0;
 let inFlightCommands = 0;
 let badgeMode = "idle";
+let lastError = "";
 let updateInProgress = false;
 let updateCheckPromise = null;
 let hydratePromise = null;
@@ -720,6 +721,53 @@ async function detachDebuggerSafe(tabId) {
   } catch {}
 }
 
+function broadcastState() {
+  try {
+    const maybePromise = chrome.runtime.sendMessage({ type: "state_updated" });
+    if (maybePromise && typeof maybePromise.catch === "function") {
+      void maybePromise.catch(() => {});
+    }
+  } catch {}
+}
+
+async function getPopupStatus() {
+  await ensureHydrated();
+  const stored = await chrome.storage.local.get([
+    "token",
+    "room",
+    "directRelayUrl",
+  ]);
+  const paired =
+    typeof stored.token === "string" &&
+    stored.token.trim().length >= MIN_TOKEN_LENGTH &&
+    stored.token === stored.token.trim();
+  let state = "idle";
+  if (!paired && !activeSocket && connectingTabId === null) {
+    state = "unpaired";
+  } else if (activeSocket && isAuthed) {
+    state = "sharing";
+  } else if (connectingTabId !== null || activeSocket) {
+    state = "connecting";
+  } else if (lastError) {
+    state = "error";
+  }
+  return {
+    ok: true,
+    state,
+    paired,
+    room: stored.room || "default",
+    directRelayUrl: stored.directRelayUrl || "",
+    tabTitle: activeTabInfo.title || "",
+    tabUrl: activeTabInfo.url || "",
+    lastError,
+    dismissedUpdateVersion,
+    updateInfo: {
+      ...updateInfo,
+      currentVersion: getCurrentVersion(),
+    },
+  };
+}
+
 async function disconnect(reason, badge = null) {
   const mySeq = ++connectSeq;
   stopKeepalive();
@@ -755,10 +803,13 @@ async function disconnect(reason, badge = null) {
 
   if (badge) {
     badgeMode = "error";
+    lastError = String(badge.title || "").replace(/^My Browser\s*[—-]\s*/, "");
     setBadge(badge.text, badge.color, badge.title);
   } else {
+    lastError = "";
     applyIdleBadge();
   }
+  broadcastState();
 
   if (maybePerformDeferredReload()) {
     return true;
@@ -794,8 +845,10 @@ async function fetchRelayWsUrl(discoveryUrl) {
 async function connectTab(tab) {
   const mySeq = ++connectSeq;
   connectingTabId = tab.id;
+  lastError = "";
   badgeMode = "connecting";
   setBadge("...", "#d97706", "My Browser — Connecting...");
+  broadcastState();
 
   const stored = await chrome.storage.local.get([
     "discoveryUrl",
@@ -812,7 +865,9 @@ async function connectTab(tab) {
   if (token.trim().length < MIN_TOKEN_LENGTH || token !== token.trim()) {
     connectingTabId = null;
     badgeMode = "error";
+    lastError = "Pair in Settings first.";
     setBadge("!", "#dc2626", "My Browser — Pair in Options first");
+    broadcastState();
     if (!maybePerformDeferredReload()) {
       void maybeAutoUpdateWhenIdle();
       void chrome.runtime.openOptionsPage();
@@ -838,7 +893,9 @@ async function connectTab(tab) {
     connectingTabId = null;
     badgeMode = "error";
     const msg = err instanceof Error ? err.message : String(err);
+    lastError = msg;
     setBadge("!", "#dc2626", `My Browser — ${msg}`);
+    broadcastState();
     if (!maybePerformDeferredReload()) {
       void maybeAutoUpdateWhenIdle();
     }
@@ -858,7 +915,9 @@ async function connectTab(tab) {
     connectingTabId = null;
     badgeMode = "error";
     const msg = err instanceof Error ? err.message : String(err);
+    lastError = `Attach failed: ${msg}`;
     setBadge("!", "#dc2626", `My Browser — Attach failed: ${msg}`);
+    broadcastState();
     if (!maybePerformDeferredReload()) {
       void maybeAutoUpdateWhenIdle();
     }
@@ -901,6 +960,7 @@ async function connectTab(tab) {
 
     if (msg.type === "auth_ok") {
       isAuthed = true;
+      lastError = "";
       badgeMode = "sharing";
       startKeepalive();
       sendJson({
@@ -912,13 +972,14 @@ async function connectTab(tab) {
       });
       const roomLabel =
         typeof msg.room === "string" && msg.room && msg.room !== "default"
-          ? ` (room: ${msg.room}, click to stop)`
-          : " (click to stop)";
+          ? ` (room: ${msg.room})`
+          : "";
       setBadge(
         "ON",
         "#16a34a",
         `My Browser — Sharing this tab${roomLabel}`,
       );
+      broadcastState();
       return;
     }
 
@@ -1008,23 +1069,6 @@ async function connectTab(tab) {
   });
 }
 
-chrome.action.onClicked.addListener(async (tab) => {
-  if (!tab || tab.id === undefined) {
-    return;
-  }
-  if (activeTabId === tab.id || connectingTabId === tab.id) {
-    await disconnect("user_toggle");
-    return;
-  }
-  if (activeTabId !== null || connectingTabId !== null || activeSocket !== null) {
-    const reloaded = await disconnect("switching_tab");
-    if (reloaded) {
-      return;
-    }
-  }
-  await connectTab(tab);
-});
-
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.tabId !== activeTabId || !activeSocket || !isAuthed) {
     return;
@@ -1091,6 +1135,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   const handle = async () => {
     await ensureHydrated();
+    if (message.type === "get_popup_status") {
+      return getPopupStatus();
+    }
+    if (message.type === "start_sharing") {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tab = tabs && tabs[0];
+      if (!tab || tab.id === undefined) {
+        return { ok: false, error: "Open a web tab first." };
+      }
+      if (activeTabId !== null || connectingTabId !== null || activeSocket !== null) {
+        const reloaded = await disconnect("switching_tab");
+        if (reloaded) {
+          return { ok: true, reloading: true, popupStatus: await getPopupStatus() };
+        }
+      }
+      await connectTab(tab);
+      return { ok: true, popupStatus: await getPopupStatus() };
+    }
+    if (message.type === "stop_sharing") {
+      await disconnect("user_toggle");
+      return { ok: true, popupStatus: await getPopupStatus() };
+    }
+    if (message.type === "open_options") {
+      await chrome.runtime.openOptionsPage();
+      return { ok: true };
+    }
     if (message.type === "get_update_status") {
       return {
         ok: true,
