@@ -1,3 +1,5 @@
+const Updater = globalThis.MyBrowserUpdater;
+
 const DEFAULT_DISCOVERY_URL =
   "https://tubelens-neon.vercel.app/api/v1/tunnel-url?name=my-browser";
 const TUNNEL_HOST_RE =
@@ -16,10 +18,140 @@ const tokenInput = document.getElementById("token");
 const saveBtn = document.getElementById("save");
 const testBtn = document.getElementById("test");
 const statusEl = document.getElementById("status");
+const versionBadge = document.getElementById("versionBadge");
+const helperBadge = document.getElementById("helperBadge");
+const updateSummary = document.getElementById("updateSummary");
+const updateNotes = document.getElementById("updateNotes");
+const updatedBanner = document.getElementById("updatedBanner");
+const updatedBannerText = document.getElementById("updatedBannerText");
+const dismissUpdatedBtn = document.getElementById("dismissUpdatedBtn");
+const autoUpdateToggle = document.getElementById("autoUpdateToggle");
+const checkUpdateBtn = document.getElementById("checkUpdateBtn");
+const applyUpdateBtn = document.getElementById("applyUpdateBtn");
+const copySetupBtn = document.getElementById("copySetupBtn");
+const updateStatusEl = document.getElementById("updateStatus");
 
 function setStatus(text, kind = "") {
   statusEl.textContent = text;
   statusEl.className = kind;
+}
+
+function setUpdateStatus(text, kind = "") {
+  updateStatusEl.textContent = text;
+  updateStatusEl.className = kind;
+}
+
+function setUpdateBusy(busy) {
+  checkUpdateBtn.disabled = busy;
+  applyUpdateBtn.disabled = busy;
+  dismissUpdatedBtn.disabled = busy;
+  autoUpdateToggle.disabled = busy;
+}
+
+function getManifestVersion() {
+  try {
+    return chrome.runtime.getManifest().version || "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
+
+function sendRuntimeMessage(msg) {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage(msg, (response) => {
+      const err = chrome.runtime.lastError;
+      if (err) {
+        reject(new Error(err.message || "Extension communication failed."));
+        return;
+      }
+      resolve(response || {});
+    });
+  });
+}
+
+function renderUpdateState(rawInfo) {
+  const info = Updater.normalizeUpdateState(rawInfo || {}, getManifestVersion());
+  const action = Updater.resolveUpdateAction({
+    helperAvailable: info.helperAvailable,
+    signed: info.signed,
+  });
+  versionBadge.textContent = `v${info.currentVersion}`;
+  if (action === "update") {
+    helperBadge.textContent = "1-click updates enabled";
+    helperBadge.className = "badge";
+  } else if (info.helperAvailable) {
+    helperBadge.textContent = "Unsigned — manual download";
+    helperBadge.className = "badge neutral";
+  } else {
+    helperBadge.textContent = "Manual ZIP mode";
+    helperBadge.className = "badge neutral";
+  }
+  autoUpdateToggle.checked = info.autoUpdate !== false;
+
+  updateNotes.hidden = true;
+  updateNotes.textContent = "";
+  updatedBanner.hidden = true;
+  updatedBannerText.textContent = "";
+  applyUpdateBtn.hidden = true;
+  updateSummary.className = "update-summary";
+
+  if (info.state === "updating") {
+    updateSummary.textContent = info.latestVersion
+      ? `Updating to v${info.latestVersion}...`
+      : "Installing update...";
+    return;
+  }
+
+  if (info.state === "available" && info.latestVersion) {
+    updateSummary.textContent =
+      action === "update"
+        ? `Update v${info.latestVersion} is ready to install.`
+        : `Update v${info.latestVersion} is available (manual ZIP download).`;
+    if (info.notes) {
+      updateNotes.textContent = info.notes;
+      updateNotes.hidden = false;
+    }
+    applyUpdateBtn.textContent = action === "update" ? "Update now" : "Download";
+    applyUpdateBtn.hidden = false;
+    return;
+  }
+
+  if (info.state === "error") {
+    updateSummary.textContent = info.error || "Could not check for updates.";
+    updateSummary.className = "update-summary err";
+    return;
+  }
+
+  if (info.state === "updated" || info.justUpdatedTo) {
+    const targetVersion = info.justUpdatedTo || info.currentVersion;
+    updateSummary.textContent = `You're running v${info.currentVersion}.`;
+    updatedBannerText.textContent = `Updated to v${targetVersion}`;
+    updatedBanner.hidden = false;
+    return;
+  }
+
+  updateSummary.textContent = `You're up to date (v${info.currentVersion}).`;
+}
+
+async function loadUpdateStatus() {
+  versionBadge.textContent = `v${getManifestVersion()}`;
+  updateSummary.textContent = "Loading update status...";
+  setUpdateBusy(true);
+  try {
+    const res = await sendRuntimeMessage({ type: "get_update_status" });
+    if (!res.ok) {
+      throw new Error(res.error || "Failed to load update status.");
+    }
+    renderUpdateState(res.updateInfo);
+    setUpdateStatus("");
+  } catch (err) {
+    updateSummary.textContent =
+      err instanceof Error ? err.message : String(err);
+    updateSummary.className = "update-summary err";
+    helperBadge.textContent = "Manual ZIP mode";
+  } finally {
+    setUpdateBusy(false);
+  }
 }
 
 function isValidDiscoveryUrl(raw) {
@@ -258,4 +390,125 @@ testBtn.addEventListener("click", async () => {
   }
 });
 
+checkUpdateBtn.addEventListener("click", async () => {
+  setUpdateBusy(true);
+  setUpdateStatus("Checking for updates...");
+  try {
+    const res = await sendRuntimeMessage({ type: "check_update" });
+    if (!res.ok) {
+      throw new Error(res.error || "Update check failed.");
+    }
+    renderUpdateState(res.updateInfo);
+    if (res.updateInfo?.state === "available" && res.updateInfo.latestVersion) {
+      setUpdateStatus(`Update v${res.updateInfo.latestVersion} found.`, "ok");
+    } else if (res.updateInfo?.state === "error") {
+      setUpdateStatus(res.updateInfo.error || "Update check failed.", "err");
+    } else {
+      setUpdateStatus("You're on the latest version.", "ok");
+    }
+  } catch (err) {
+    setUpdateStatus(
+      `Check failed: ${err instanceof Error ? err.message : String(err)}`,
+      "err",
+    );
+  } finally {
+    setUpdateBusy(false);
+  }
+});
+
+applyUpdateBtn.addEventListener("click", async () => {
+  setUpdateBusy(true);
+  setUpdateStatus("Starting update...");
+  try {
+    const res = await sendRuntimeMessage({ type: "apply_update" });
+    if (res.updateInfo) {
+      renderUpdateState(res.updateInfo);
+    }
+    if (!res.ok) {
+      setUpdateStatus(res.error || "Update failed.", "err");
+      return;
+    }
+    if (res.reloading) {
+      setUpdateStatus(
+        `Updated to v${res.version}. Reloading extension...`,
+        "ok",
+      );
+      return;
+    }
+    if (res.fallbackDownload) {
+      setUpdateStatus("Opened release ZIP download in a new tab.", "ok");
+      return;
+    }
+    setUpdateStatus("You're already up to date.", "ok");
+  } catch (err) {
+    setUpdateStatus(
+      `Update failed: ${err instanceof Error ? err.message : String(err)}`,
+      "err",
+    );
+  } finally {
+    setUpdateBusy(false);
+  }
+});
+
+autoUpdateToggle.addEventListener("change", async () => {
+  const enabled = autoUpdateToggle.checked;
+  setUpdateBusy(true);
+  try {
+    const res = await sendRuntimeMessage({
+      type: "set_auto_update",
+      enabled,
+    });
+    if (!res.ok) {
+      throw new Error(res.error || "Could not save auto-update setting.");
+    }
+    if (res.updateInfo) {
+      renderUpdateState(res.updateInfo);
+    }
+    setUpdateStatus(
+      enabled ? "Auto-update when idle enabled." : "Auto-update disabled.",
+      "ok",
+    );
+  } catch (err) {
+    autoUpdateToggle.checked = !enabled;
+    setUpdateStatus(
+      err instanceof Error ? err.message : String(err),
+      "err",
+    );
+  } finally {
+    setUpdateBusy(false);
+  }
+});
+
+dismissUpdatedBtn.addEventListener("click", async () => {
+  setUpdateBusy(true);
+  try {
+    const res = await sendRuntimeMessage({
+      type: "dismiss_update",
+      kind: "updated",
+    });
+    if (res.ok && res.updateInfo) {
+      renderUpdateState(res.updateInfo);
+    }
+    setUpdateStatus("");
+  } catch (err) {
+    setUpdateStatus(
+      err instanceof Error ? err.message : String(err),
+      "err",
+    );
+  } finally {
+    setUpdateBusy(false);
+  }
+});
+
+copySetupBtn.addEventListener("click", async () => {
+  const cmd = Updater.getInstallCommand(navigator.userAgent);
+  try {
+    await navigator.clipboard.writeText(cmd);
+    setUpdateStatus("Setup command copied to clipboard.", "ok");
+  } catch {
+    setUpdateStatus(`Copy failed. Run manually: ${cmd}`, "err");
+  }
+});
+
 void loadSettings();
+void loadUpdateStatus();

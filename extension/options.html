@@ -42,6 +42,22 @@
         flex-wrap: wrap;
         font-size: 14px;
       }
+      .update-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .update-header h2 {
+        margin: 0;
+      }
+      .update-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
       .badge {
         display: inline-block;
         font-size: 12px;
@@ -51,11 +67,48 @@
         background: #16a34a;
         color: #fff;
       }
+      .badge.neutral {
+        background: rgba(128, 128, 128, 0.22);
+        color: inherit;
+      }
+      .badge.update {
+        background: #7c4dda;
+        color: #fff;
+      }
+      .update-summary {
+        margin-top: 10px;
+        font-size: 14px;
+      }
+      .update-notes {
+        margin-top: 4px;
+        font-size: 12px;
+        opacity: 0.78;
+      }
+      .updated-banner {
+        margin-top: 12px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid rgba(22, 163, 74, 0.45);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        font-size: 13px;
+      }
       label {
         display: block;
         font-size: 13px;
         font-weight: 600;
         margin: 14px 0 6px;
+      }
+      label.toggle-label {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 500;
+        margin: 14px 0 0;
+        cursor: pointer;
       }
       input {
         width: 100%;
@@ -65,6 +118,11 @@
         border: 1px solid rgba(128, 128, 128, 0.45);
         border-radius: 6px;
         background: transparent;
+      }
+      input[type="checkbox"] {
+        width: auto;
+        padding: 0;
+        margin: 0;
       }
       input#pairCode {
         font-size: 22px;
@@ -91,6 +149,10 @@
         border: 1px solid rgba(128, 128, 128, 0.45);
         cursor: pointer;
       }
+      button.small {
+        padding: 5px 10px;
+        font-size: 12px;
+      }
       button:disabled {
         opacity: 0.55;
         cursor: not-allowed;
@@ -99,6 +161,11 @@
         background: #16a34a;
         color: #fff;
         border-color: #15803d;
+      }
+      button.accent {
+        background: #7c4dda;
+        color: #fff;
+        border-color: #6d28d9;
       }
       button.danger {
         background: transparent;
@@ -109,16 +176,18 @@
         border: 1px solid rgba(128, 128, 128, 0.3);
         border-radius: 10px;
         padding: 12px 18px;
+        margin-bottom: 18px;
       }
       summary {
         cursor: pointer;
         font-size: 13px;
         font-weight: 600;
       }
-      #status {
-        margin-top: 14px;
+      #status,
+      #updateStatus {
+        margin-top: 12px;
         font-size: 13px;
-        min-height: 20px;
+        min-height: 18px;
       }
       .ok {
         color: #16a34a;
@@ -128,6 +197,15 @@
       }
       [hidden] {
         display: none !important;
+      }
+      @media (max-width: 480px) {
+        body {
+          margin: 20px auto;
+          padding: 0 14px;
+        }
+        .row button {
+          width: 100%;
+        }
       }
     </style>
   </head>
@@ -185,6 +263,39 @@
       </div>
     </div>
 
+    <div id="updatesCard" class="card">
+      <div class="update-header">
+        <h2>Updates</h2>
+        <div class="update-meta">
+          <span id="versionBadge" class="badge neutral">v...</span>
+          <span id="helperBadge" class="badge neutral">Checking...</span>
+        </div>
+      </div>
+
+      <div id="updateSummary" class="update-summary">Loading update status...</div>
+      <div id="updateNotes" class="update-notes" hidden></div>
+
+      <div id="updatedBanner" class="updated-banner" hidden>
+        <span id="updatedBannerText"></span>
+        <button id="dismissUpdatedBtn" class="small" type="button">Dismiss</button>
+      </div>
+
+      <label class="toggle-label" for="autoUpdateToggle">
+        <input id="autoUpdateToggle" type="checkbox" checked />
+        <span>Auto-update when idle</span>
+      </label>
+
+      <div class="row">
+        <button id="checkUpdateBtn" type="button">Check updates</button>
+        <button id="applyUpdateBtn" class="accent" type="button" hidden>
+          Download
+        </button>
+        <button id="copySetupBtn" type="button">Copy setup command</button>
+      </div>
+
+      <div id="updateStatus" role="status" aria-live="polite"></div>
+    </div>
+
     <details>
       <summary>Advanced: manual token / custom discovery URL</summary>
 
@@ -223,6 +334,7 @@
 
     <div id="status" role="status" aria-live="polite"></div>
 
+    <script src="updater.js"></script>
     <script src="options.js"></script>
   </body>
 </html>

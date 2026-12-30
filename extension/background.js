@@ -1,9 +1,14 @@
+importScripts("updater.js");
+
+const Updater = globalThis.MyBrowserUpdater;
+
 const DEFAULT_DISCOVERY_URL =
   "https://tubelens-neon.vercel.app/api/v1/tunnel-url?name=my-browser";
 const TUNNEL_HOST_RE =
   /^https:\/\/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.trycloudflare\.com(?::\d{1,5})?$/;
 const MIN_TOKEN_LENGTH = 16;
 const KEEPALIVE_ALARM = "my-browser-keepalive";
+const UPDATE_ALARM = "my-browser-update-check";
 const KEEPALIVE_MS = 20000;
 
 let activeTabId = null;
@@ -15,6 +20,30 @@ let isAuthed = false;
 let debuggerAttached = false;
 let keepaliveTimer = null;
 let connectSeq = 0;
+let inFlightCommands = 0;
+let badgeMode = "idle";
+let updateInProgress = false;
+let updateCheckPromise = null;
+let hydratePromise = null;
+let dismissedUpdateVersion = "";
+let pendingReloadVersion = "";
+let updateInfo = Updater.normalizeUpdateState(
+  {
+    state: "idle",
+    helperAvailable: false,
+    signed: false,
+    autoUpdate: true,
+  },
+  getCurrentVersion(),
+);
+
+function getCurrentVersion() {
+  try {
+    return chrome.runtime.getManifest().version || "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
 
 function setBadge(text, color, title) {
   void chrome.action.setBadgeText({ text });
@@ -22,6 +51,610 @@ function setBadge(text, color, title) {
     void chrome.action.setBadgeBackgroundColor({ color });
   }
   void chrome.action.setTitle({ title });
+}
+
+function isBusySharing() {
+  return (
+    activeTabId !== null ||
+    connectingTabId !== null ||
+    activeSocket !== null ||
+    isAuthed
+  );
+}
+
+function applyIdleBadge() {
+  badgeMode = "idle";
+  if (
+    updateInfo.state === "available" &&
+    updateInfo.latestVersion &&
+    updateInfo.latestVersion !== dismissedUpdateVersion
+  ) {
+    setBadge(
+      "↑",
+      "#7c4dda",
+      `My Browser — Update v${updateInfo.latestVersion} available`,
+    );
+    return;
+  }
+  setBadge("", "#6b7280", "My Browser — Click to share this tab");
+}
+
+function refreshIdleBadge() {
+  if (badgeMode === "idle" && !isBusySharing()) {
+    applyIdleBadge();
+  }
+}
+
+function buildVersionedReleaseUrl(version) {
+  const clean = Updater.parseSemver(version)
+    ? String(version).trim().replace(/^v/, "")
+    : "";
+  if (!clean) {
+    return Updater.LATEST_RELEASE_ZIP_URL;
+  }
+  const candidate = `https://github.com/Utkarshchaudhary009/my-browser/releases/download/v${clean}/my-browser-extension.zip`;
+  return Updater.isSafeReleaseUrl(candidate)
+    ? candidate
+    : Updater.LATEST_RELEASE_ZIP_URL;
+}
+
+async function persistUpdateState() {
+  await chrome.storage.local.set({
+    updateInfo,
+    autoUpdate: updateInfo.autoUpdate,
+    justUpdatedTo: updateInfo.justUpdatedTo,
+    dismissedUpdateVersion,
+    pendingReloadVersion,
+  });
+}
+
+async function ensureHydrated() {
+  if (hydratePromise) {
+    return hydratePromise;
+  }
+  hydratePromise = (async () => {
+    const stored = await chrome.storage.local.get([
+      "updateInfo",
+      "autoUpdate",
+      "justUpdatedTo",
+      "dismissedUpdateVersion",
+      "pendingReloadVersion",
+    ]);
+    const currentVersion = getCurrentVersion();
+    const rawInfo =
+      stored.updateInfo && typeof stored.updateInfo === "object"
+        ? stored.updateInfo
+        : {};
+    const autoUpdate =
+      stored.autoUpdate !== undefined
+        ? stored.autoUpdate !== false
+        : rawInfo.autoUpdate !== false;
+    let justUpdatedTo =
+      typeof stored.justUpdatedTo === "string"
+        ? stored.justUpdatedTo
+        : typeof rawInfo.justUpdatedTo === "string"
+          ? rawInfo.justUpdatedTo
+          : "";
+    dismissedUpdateVersion =
+      typeof stored.dismissedUpdateVersion === "string"
+        ? stored.dismissedUpdateVersion
+        : "";
+    pendingReloadVersion =
+      typeof stored.pendingReloadVersion === "string"
+        ? stored.pendingReloadVersion
+        : "";
+    if (pendingReloadVersion && pendingReloadVersion === currentVersion) {
+      pendingReloadVersion = "";
+      void chrome.storage.local.set({ pendingReloadVersion: "" });
+    }
+
+    let normalized = Updater.normalizeUpdateState(
+      {
+        ...rawInfo,
+        signed: rawInfo.signed === true,
+        autoUpdate,
+        justUpdatedTo,
+      },
+      currentVersion,
+    );
+
+    if (
+      normalized.latestVersion &&
+      Updater.isNewerVersion(currentVersion, normalized.latestVersion) &&
+      normalized.state === "available"
+    ) {
+      justUpdatedTo = "";
+      normalized = { ...normalized, justUpdatedTo: "" };
+    } else if (
+      normalized.state === "available" &&
+      (!normalized.latestVersion ||
+        !Updater.isNewerVersion(currentVersion, normalized.latestVersion))
+    ) {
+      normalized = {
+        ...normalized,
+        state: justUpdatedTo === currentVersion ? "updated" : "idle",
+        latestVersion: justUpdatedTo === currentVersion ? currentVersion : "",
+        notes: "",
+        error: "",
+      };
+    } else if (justUpdatedTo === currentVersion && normalized.state === "idle") {
+      normalized = {
+        ...normalized,
+        state: "updated",
+        latestVersion: currentVersion,
+      };
+    }
+
+    updateInfo = normalized;
+    refreshIdleBadge();
+  })();
+  return hydratePromise;
+}
+
+function ensureUpdateAlarm() {
+  void chrome.alarms
+    .get(UPDATE_ALARM)
+    .then((existing) => {
+      if (!existing) {
+        return chrome.alarms.create(UPDATE_ALARM, {
+          periodInMinutes: Updater.UPDATE_CHECK_INTERVAL_MINUTES,
+        });
+      }
+      return undefined;
+    })
+    .catch(() => {});
+}
+
+function maybePerformDeferredReload() {
+  if (!pendingReloadVersion || isBusySharing() || inFlightCommands > 0) {
+    return false;
+  }
+  pendingReloadVersion = "";
+  void chrome.storage.local.set({ pendingReloadVersion: "" });
+  chrome.runtime.reload();
+  return true;
+}
+
+function sendNativeMessage(payload) {
+  return new Promise((resolve, reject) => {
+    try {
+      chrome.runtime.sendNativeMessage(
+        Updater.NATIVE_HOST_NAME,
+        payload,
+        (response) => {
+          const err = chrome.runtime.lastError;
+          if (err) {
+            reject(new Error(err.message || "Native messaging failed"));
+            return;
+          }
+          resolve(response || {});
+        },
+      );
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+async function fetchGitHubLatestRelease(currentVersion) {
+  const res = await fetch(Updater.LATEST_RELEASE_API_URL, {
+    cache: "no-store",
+    headers: { Accept: "application/vnd.github+json" },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    throw new Error(`Update check HTTP ${res.status}`);
+  }
+  const payload = await res.json();
+  const rawTag = String(payload?.tag_name || "").trim();
+  const latestVersion = Updater.parseSemver(rawTag)
+    ? rawTag.replace(/^v/, "")
+    : "";
+  const assets = Array.isArray(payload?.assets) ? payload.assets : [];
+  const zipAsset = assets.find(
+    (asset) => asset?.name === "my-browser-extension.zip",
+  );
+  const candidateUrl = zipAsset?.browser_download_url || "";
+  const downloadUrl = Updater.isSafeReleaseUrl(candidateUrl)
+    ? candidateUrl
+    : buildVersionedReleaseUrl(latestVersion);
+  const updateAvailable = Updater.isNewerVersion(currentVersion, latestVersion);
+  return {
+    latestVersion,
+    updateAvailable,
+    notes: Updater.sanitizeNotes(payload?.body || ""),
+    downloadUrl,
+  };
+}
+
+async function openFallbackDownload(candidateUrl) {
+  const url = Updater.isSafeReleaseUrl(candidateUrl)
+    ? candidateUrl
+    : Updater.LATEST_RELEASE_ZIP_URL;
+  await chrome.tabs.create({ url });
+  return {
+    ok: true,
+    updated: false,
+    fallbackDownload: true,
+    downloadUrl: url,
+  };
+}
+
+async function checkForUpdates({ triggerAuto = true } = {}) {
+  if (updateInProgress) {
+    return updateInfo;
+  }
+  if (updateCheckPromise) {
+    return updateCheckPromise;
+  }
+  updateCheckPromise = (async () => {
+    await ensureHydrated();
+    if (updateInProgress) {
+      return updateInfo;
+    }
+    const currentVersion = getCurrentVersion();
+    const now = Date.now();
+
+    try {
+      const res = await sendNativeMessage({ action: "check" });
+      if (updateInProgress) {
+        return updateInfo;
+      }
+      if (!res || res.ok !== true) {
+        updateInfo = Updater.normalizeUpdateState(
+          {
+            state: "error",
+            latestVersion: updateInfo.latestVersion,
+            notes: updateInfo.notes,
+            helperAvailable: true,
+            helperVersion:
+              typeof res?.helperVersion === "string"
+                ? res.helperVersion
+                : updateInfo.helperVersion,
+            signed: false,
+            autoUpdate: updateInfo.autoUpdate,
+            lastCheckedAt: now,
+            justUpdatedTo: updateInfo.justUpdatedTo,
+            error: String(res?.error || res?.reason || "Update check failed"),
+            downloadUrl: updateInfo.downloadUrl,
+          },
+          currentVersion,
+        );
+      } else {
+        const latestVersion = Updater.parseSemver(res.latestVersion)
+          ? String(res.latestVersion).trim().replace(/^v/, "")
+          : "";
+        const updateAvailable = Boolean(
+          res.updateAvailable &&
+            Updater.isNewerVersion(currentVersion, latestVersion),
+        );
+        const nextJustUpdatedTo = updateAvailable
+          ? ""
+          : updateInfo.justUpdatedTo;
+        const state = updateAvailable
+          ? "available"
+          : nextJustUpdatedTo === currentVersion
+            ? "updated"
+            : "up-to-date";
+        updateInfo = Updater.normalizeUpdateState(
+          {
+            state,
+            latestVersion,
+            notes: res.notes || "",
+            helperAvailable: true,
+            helperVersion:
+              typeof res.helperVersion === "string" ? res.helperVersion : "",
+            signed: res.signed === true,
+            autoUpdate: updateInfo.autoUpdate,
+            lastCheckedAt: now,
+            justUpdatedTo: nextJustUpdatedTo,
+            error: "",
+            downloadUrl: buildVersionedReleaseUrl(latestVersion),
+          },
+          currentVersion,
+        );
+      }
+    } catch (err) {
+      if (updateInProgress) {
+        return updateInfo;
+      }
+      if (Updater.isHelperMissingError(err)) {
+        try {
+          const gh = await fetchGitHubLatestRelease(currentVersion);
+          if (updateInProgress) {
+            return updateInfo;
+          }
+          const nextJustUpdatedTo = gh.updateAvailable
+            ? ""
+            : updateInfo.justUpdatedTo;
+          const state = gh.updateAvailable
+            ? "available"
+            : nextJustUpdatedTo === currentVersion
+              ? "updated"
+              : "up-to-date";
+          updateInfo = Updater.normalizeUpdateState(
+            {
+              state,
+              latestVersion: gh.latestVersion,
+              notes: gh.notes,
+              helperAvailable: false,
+              helperVersion: "",
+              signed: false,
+              autoUpdate: updateInfo.autoUpdate,
+              lastCheckedAt: now,
+              justUpdatedTo: nextJustUpdatedTo,
+              error: "",
+              downloadUrl: gh.downloadUrl,
+            },
+            currentVersion,
+          );
+        } catch (ghErr) {
+          if (updateInProgress) {
+            return updateInfo;
+          }
+          updateInfo = Updater.normalizeUpdateState(
+            {
+              state: "error",
+              latestVersion: updateInfo.latestVersion,
+              notes: updateInfo.notes,
+              helperAvailable: false,
+              helperVersion: "",
+              signed: false,
+              autoUpdate: updateInfo.autoUpdate,
+              lastCheckedAt: now,
+              justUpdatedTo: updateInfo.justUpdatedTo,
+              error:
+                ghErr instanceof Error ? ghErr.message : String(ghErr),
+              downloadUrl: updateInfo.downloadUrl,
+            },
+            currentVersion,
+          );
+        }
+      } else {
+        updateInfo = Updater.normalizeUpdateState(
+          {
+            state: "error",
+            latestVersion: updateInfo.latestVersion,
+            notes: updateInfo.notes,
+            helperAvailable: updateInfo.helperAvailable,
+            helperVersion: updateInfo.helperVersion,
+            signed: false,
+            autoUpdate: updateInfo.autoUpdate,
+            lastCheckedAt: now,
+            justUpdatedTo: updateInfo.justUpdatedTo,
+            error: err instanceof Error ? err.message : String(err),
+            downloadUrl: updateInfo.downloadUrl,
+          },
+          currentVersion,
+        );
+      }
+    }
+
+    await persistUpdateState();
+    refreshIdleBadge();
+    if (triggerAuto) {
+      void maybeAutoUpdateWhenIdle();
+    }
+    return updateInfo;
+  })();
+
+  try {
+    return await updateCheckPromise;
+  } finally {
+    updateCheckPromise = null;
+  }
+}
+
+async function applyUpdate({ auto = false } = {}) {
+  await ensureHydrated();
+  if (updateInProgress) {
+    return {
+      ok: false,
+      updated: false,
+      error: "Update already in progress.",
+    };
+  }
+
+  if (pendingReloadVersion) {
+    if (auto) {
+      return {
+        ok: true,
+        updated: true,
+        reloading: false,
+        deferredReload: true,
+        version: pendingReloadVersion,
+      };
+    }
+    if (pendingReloadVersion) {
+      void chrome.storage.local.set({ pendingReloadVersion: "" });
+    }
+    const version = pendingReloadVersion;
+    pendingReloadVersion = "";
+    setTimeout(() => {
+      chrome.runtime.reload();
+    }, 180);
+    return {
+      ok: true,
+      updated: true,
+      reloading: true,
+      version,
+    };
+  }
+
+  const safeDownloadUrl = Updater.isSafeReleaseUrl(updateInfo.downloadUrl)
+    ? updateInfo.downloadUrl
+    : Updater.LATEST_RELEASE_ZIP_URL;
+
+  if (
+    !updateInfo.helperAvailable ||
+    (updateInfo.helperAvailable && updateInfo.signed === false)
+  ) {
+    if (auto) {
+      return { ok: false, updated: false };
+    }
+    return openFallbackDownload(safeDownloadUrl);
+  }
+
+  updateInProgress = true;
+  const currentVersion = getCurrentVersion();
+  try {
+    const res = await sendNativeMessage({ action: "update" });
+    if (res && res.ok === true && res.updated === true) {
+      const nextVersion = Updater.parseSemver(res.version)
+        ? String(res.version).trim().replace(/^v/, "")
+        : updateInfo.latestVersion;
+      dismissedUpdateVersion = "";
+      updateInfo = Updater.normalizeUpdateState(
+        {
+          ...updateInfo,
+          state: "updated",
+          latestVersion: nextVersion,
+          justUpdatedTo: nextVersion,
+          lastCheckedAt: Date.now(),
+          error: "",
+        },
+        currentVersion,
+      );
+      const deferReload = auto && (isBusySharing() || inFlightCommands > 0);
+      pendingReloadVersion = deferReload ? nextVersion : "";
+      await persistUpdateState();
+      if (deferReload) {
+        return {
+          ok: true,
+          updated: true,
+          reloading: false,
+          deferredReload: true,
+          version: nextVersion,
+        };
+      }
+      setTimeout(() => {
+        chrome.runtime.reload();
+      }, 180);
+      return {
+        ok: true,
+        updated: true,
+        reloading: true,
+        version: nextVersion,
+      };
+    }
+
+    if (res && res.ok === true && res.updated === false) {
+      updateInfo = Updater.normalizeUpdateState(
+        {
+          ...updateInfo,
+          state: "up-to-date",
+          lastCheckedAt: Date.now(),
+          error: "",
+        },
+        currentVersion,
+      );
+      await persistUpdateState();
+      refreshIdleBadge();
+      return {
+        ok: true,
+        updated: false,
+        version: res.version || currentVersion,
+      };
+    }
+
+    if (
+      res?.reason === "unsigned_release" ||
+      res?.reason === "signing_key_not_configured"
+    ) {
+      updateInfo = Updater.normalizeUpdateState(
+        {
+          ...updateInfo,
+          signed: false,
+          error: "",
+          lastCheckedAt: Date.now(),
+        },
+        currentVersion,
+      );
+      await persistUpdateState();
+      if (auto) {
+        return { ok: false, updated: false, reason: res.reason };
+      }
+      return openFallbackDownload(safeDownloadUrl);
+    }
+
+    const errorMessage = String(
+      res?.error || res?.reason || "Update failed.",
+    );
+    updateInfo = Updater.normalizeUpdateState(
+      {
+        ...updateInfo,
+        state: "error",
+        error: errorMessage,
+        lastCheckedAt: Date.now(),
+      },
+      currentVersion,
+    );
+    await persistUpdateState();
+    return {
+      ok: false,
+      updated: false,
+      reason: res?.reason || "update_failed",
+      error: updateInfo.error,
+    };
+  } catch (err) {
+    if (Updater.isHelperMissingError(err)) {
+      updateInfo = Updater.normalizeUpdateState(
+        {
+          ...updateInfo,
+          helperAvailable: false,
+          helperVersion: "",
+          signed: false,
+          error: "",
+          lastCheckedAt: Date.now(),
+        },
+        currentVersion,
+      );
+      await persistUpdateState();
+      if (auto) {
+        return { ok: false, updated: false };
+      }
+      return openFallbackDownload(safeDownloadUrl);
+    }
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    updateInfo = Updater.normalizeUpdateState(
+      {
+        ...updateInfo,
+        state: "error",
+        error: errorMessage,
+        lastCheckedAt: Date.now(),
+      },
+      currentVersion,
+    );
+    await persistUpdateState();
+    return { ok: false, updated: false, error: updateInfo.error };
+  } finally {
+    updateInProgress = false;
+  }
+}
+
+async function maybeAutoUpdateWhenIdle() {
+  await ensureHydrated();
+  if (updateInProgress) {
+    return;
+  }
+  if (maybePerformDeferredReload()) {
+    return;
+  }
+  const canAuto = Updater.shouldAutoUpdate({
+    autoUpdate: updateInfo.autoUpdate,
+    updateState: updateInfo.state,
+    helperAvailable: updateInfo.helperAvailable,
+    signed: updateInfo.signed,
+    isSharing: activeTabId !== null || activeSocket !== null || isAuthed,
+    isConnecting: connectingTabId !== null,
+    inFlightCommands,
+    dismissedVersion: dismissedUpdateVersion,
+    latestVersion: updateInfo.latestVersion,
+  });
+  if (!canAuto) {
+    return;
+  }
+  await applyUpdate({ auto: true });
 }
 
 function isValidTunnelHost(raw) {
@@ -84,9 +717,7 @@ async function detachDebuggerSafe(tabId) {
   }
   try {
     await chrome.debugger.detach({ tabId });
-  } catch {
-    // Already detached or tab closed.
-  }
+  } catch {}
 }
 
 async function disconnect(reason, badge = null) {
@@ -111,9 +742,7 @@ async function disconnect(reason, badge = null) {
         sock.send(JSON.stringify({ type: "detached", reason }));
       }
       sock.close(1000, reason);
-    } catch {
-      // Ignore close errors on already-closed sockets.
-    }
+    } catch {}
   }
 
   if (wasAttached && tabId !== null) {
@@ -121,14 +750,21 @@ async function disconnect(reason, badge = null) {
   }
 
   if (mySeq !== connectSeq) {
-    return;
+    return false;
   }
 
   if (badge) {
+    badgeMode = "error";
     setBadge(badge.text, badge.color, badge.title);
   } else {
-    setBadge("", "#6b7280", "My Browser — Click to share this tab");
+    applyIdleBadge();
   }
+
+  if (maybePerformDeferredReload()) {
+    return true;
+  }
+  void maybeAutoUpdateWhenIdle();
+  return false;
 }
 
 async function fetchRelayWsUrl(discoveryUrl) {
@@ -158,6 +794,7 @@ async function fetchRelayWsUrl(discoveryUrl) {
 async function connectTab(tab) {
   const mySeq = ++connectSeq;
   connectingTabId = tab.id;
+  badgeMode = "connecting";
   setBadge("...", "#d97706", "My Browser — Connecting...");
 
   const stored = await chrome.storage.local.get([
@@ -174,8 +811,12 @@ async function connectTab(tab) {
   const token = stored.token || "";
   if (token.trim().length < MIN_TOKEN_LENGTH || token !== token.trim()) {
     connectingTabId = null;
+    badgeMode = "error";
     setBadge("!", "#dc2626", "My Browser — Pair in Options first");
-    void chrome.runtime.openOptionsPage();
+    if (!maybePerformDeferredReload()) {
+      void maybeAutoUpdateWhenIdle();
+      void chrome.runtime.openOptionsPage();
+    }
     return;
   }
 
@@ -195,8 +836,12 @@ async function connectTab(tab) {
       return;
     }
     connectingTabId = null;
+    badgeMode = "error";
     const msg = err instanceof Error ? err.message : String(err);
     setBadge("!", "#dc2626", `My Browser — ${msg}`);
+    if (!maybePerformDeferredReload()) {
+      void maybeAutoUpdateWhenIdle();
+    }
     return;
   }
 
@@ -211,8 +856,12 @@ async function connectTab(tab) {
       return;
     }
     connectingTabId = null;
+    badgeMode = "error";
     const msg = err instanceof Error ? err.message : String(err);
     setBadge("!", "#dc2626", `My Browser — Attach failed: ${msg}`);
+    if (!maybePerformDeferredReload()) {
+      void maybeAutoUpdateWhenIdle();
+    }
     return;
   }
 
@@ -252,6 +901,7 @@ async function connectTab(tab) {
 
     if (msg.type === "auth_ok") {
       isAuthed = true;
+      badgeMode = "sharing";
       startKeepalive();
       sendJson({
         type: "tab",
@@ -278,6 +928,7 @@ async function connectTab(tab) {
 
     if (msg.type === "cdp_command" && typeof msg.method === "string") {
       const cmdTabId = activeTabId;
+      inFlightCommands += 1;
       try {
         const result = await chrome.debugger.sendCommand(
           { tabId: cmdTabId },
@@ -297,6 +948,14 @@ async function connectTab(tab) {
               message: err instanceof Error ? err.message : String(err),
             },
           });
+        }
+      } finally {
+        inFlightCommands = Math.max(0, inFlightCommands - 1);
+        if (inFlightCommands === 0) {
+          if (maybePerformDeferredReload()) {
+            return;
+          }
+          void maybeAutoUpdateWhenIdle();
         }
       }
     }
@@ -358,7 +1017,10 @@ chrome.action.onClicked.addListener(async (tab) => {
     return;
   }
   if (activeTabId !== null || connectingTabId !== null || activeSocket !== null) {
-    await disconnect("switching_tab");
+    const reloaded = await disconnect("switching_tab");
+    if (reloaded) {
+      return;
+    }
   }
   await connectTab(tab);
 });
@@ -401,6 +1063,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEPALIVE_ALARM && activeSocket) {
     sendJson({ type: "ping" });
+    return;
+  }
+  if (alarm.name === UPDATE_ALARM) {
+    void checkForUpdates({ triggerAuto: true });
   }
 });
 
@@ -415,6 +1081,101 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender?.id && sender.id !== chrome.runtime.id) {
+    return false;
+  }
+  if (!message || typeof message.type !== "string") {
+    return false;
+  }
+
+  const handle = async () => {
+    await ensureHydrated();
+    if (message.type === "get_update_status") {
+      return {
+        ok: true,
+        updateInfo: {
+          ...updateInfo,
+          currentVersion: getCurrentVersion(),
+        },
+        dismissedUpdateVersion,
+      };
+    }
+    if (message.type === "check_update") {
+      const next = await checkForUpdates({ triggerAuto: false });
+      return { ok: true, updateInfo: next, dismissedUpdateVersion };
+    }
+    if (message.type === "apply_update") {
+      const result = await applyUpdate({ auto: false });
+      return {
+        ...result,
+        updateInfo: {
+          ...updateInfo,
+          currentVersion: getCurrentVersion(),
+        },
+      };
+    }
+    if (message.type === "set_auto_update") {
+      const enabled = Boolean(message.enabled);
+      updateInfo = { ...updateInfo, autoUpdate: enabled };
+      await persistUpdateState();
+      if (enabled) {
+        void maybeAutoUpdateWhenIdle();
+      }
+      return { ok: true, updateInfo };
+    }
+    if (message.type === "dismiss_update") {
+      if (message.kind === "updated" || updateInfo.state !== "available") {
+        updateInfo = {
+          ...updateInfo,
+          justUpdatedTo: "",
+          state: updateInfo.state === "updated" ? "idle" : updateInfo.state,
+        };
+      } else if (updateInfo.latestVersion) {
+        dismissedUpdateVersion = updateInfo.latestVersion;
+      }
+      await persistUpdateState();
+      refreshIdleBadge();
+      return { ok: true, updateInfo, dismissedUpdateVersion };
+    }
+    return { ok: false, error: "Unknown message type" };
+  };
+
+  handle()
+    .then((res) => sendResponse(res))
+    .catch((err) =>
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  return true;
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  ensureUpdateAlarm();
+  void ensureHydrated().then(() => {
+    refreshIdleBadge();
+    if (maybePerformDeferredReload()) {
+      return undefined;
+    }
+    return checkForUpdates({ triggerAuto: true });
+  });
+});
+
 chrome.runtime.onStartup.addListener(() => {
-  setBadge("", "#6b7280", "My Browser — Click to share this tab");
+  badgeMode = "idle";
+  ensureUpdateAlarm();
+  void ensureHydrated().then(() => {
+    refreshIdleBadge();
+    if (maybePerformDeferredReload()) {
+      return undefined;
+    }
+    return checkForUpdates({ triggerAuto: true });
+  });
+});
+
+ensureUpdateAlarm();
+void ensureHydrated().then(() => {
+  maybePerformDeferredReload();
 });

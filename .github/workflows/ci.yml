@@ -13,11 +13,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Run relay tests
-        run: node --test relay/browser-relay.test.mjs
+      - name: Run tests
+        run: node --test relay/browser-relay.test.mjs extension/updater.test.mjs updater/updater.test.mjs
       - name: Validate manifest and scripts
         run: |
           node -e 'JSON.parse(require("node:fs").readFileSync("extension/manifest.json", "utf8"))'
+          node --check extension/updater.js
           node --check extension/background.js
           node --check extension/options.js
+          node --check scripts/generate-update-keys.mjs
+          node --check scripts/sign-update.mjs
+          python3 -m py_compile updater/my_browser_updater.py
           bash -n scripts/start-relay.sh
+          bash -n scripts/install-extension.sh
