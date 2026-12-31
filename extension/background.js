@@ -1217,7 +1217,7 @@ async function attemptReconnect() {
     let tab = null;
     if (fullAccess) {
       const allTabs = await chrome.tabs.query({}).catch(() => []);
-      tab = allTabs.find((t) => t?.active) || allTabs[0] || { id: 0, title: "", url: "about:blank" };
+      tab = allTabs.find((t) => t?.active) || allTabs[0] || null;
     } else if (lastTargetTabId !== null) {
       try {
         tab = await chrome.tabs.get(lastTargetTabId);
@@ -1235,7 +1235,7 @@ async function attemptReconnect() {
     if (!wantsConnected || !autoReconnect || isBusySharing()) {
       return;
     }
-    if (!tab || tab.id === undefined) {
+    if (!fullAccess && (!tab || tab.id === undefined)) {
       scheduleReconnect("Open a web tab to reconnect.");
       return;
     }
@@ -1472,10 +1472,13 @@ async function connectTab(tab, { isRetry = false } = {}) {
 
   attachedTabs.clear();
   if (fullAccess) {
-    const allTabs = await chrome.tabs.query({}).catch(() => [tab]);
-    const list = Array.isArray(allTabs) && allTabs.length > 0 ? allTabs : [tab];
+    const allTabs = await chrome.tabs.query({}).catch(() => (tab ? [tab] : []));
+    const list = Array.isArray(allTabs) && allTabs.length > 0 ? allTabs : tab ? [tab] : [];
     const localAttached = [];
     for (const candidate of list) {
+      if (!candidate || candidate.id === undefined) {
+        continue;
+      }
       const entry = await attachSingleTab(candidate, mySeq);
       if (entry) {
         localAttached.push(entry.tabId);
@@ -1995,8 +1998,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     if (message.type === "start_sharing") {
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-      const tab = (tabs && tabs[0]) || (fullAccess ? { id: 0, title: "", url: "about:blank" } : null);
-      if (!tab || tab.id === undefined) {
+      const tab = (tabs && tabs[0]) || null;
+      if (!fullAccess && (!tab || tab.id === undefined)) {
         return { ok: false, error: "Open a web tab first." };
       }
       if (activeTabId !== null || connectingTabId !== null || activeSocket !== null) {
