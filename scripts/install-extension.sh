@@ -117,9 +117,11 @@ if not os.path.isfile(manifest_path):
   raise SystemExit("Extracted extension is missing manifest.json")
 with open(manifest_path, "r", encoding="utf-8") as mf:
   manifest = json.load(mf)
+if not isinstance(manifest, dict):
+  raise SystemExit("Extracted manifest must be a JSON object")
 if manifest.get("key") != pinned_key:
   raise SystemExit("Extracted manifest public key mismatch")
-if not re.fullmatch(r"\d+\.\d+\.\d+", str(manifest.get("version", ""))):
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(manifest.get("version", ""))):
   raise SystemExit("Extracted manifest has invalid version")
 PY
 

@@ -50,7 +50,7 @@ function Read-NativeMessage {
 function Parse-Semver([string]$raw) {
   if (-not $raw) { return $null }
   $clean = $raw.Trim().TrimStart('v')
-  if ($clean -notmatch '^(\d+)\.(\d+)\.(\d+)$') { return $null }
+  if ($clean -notmatch '^([0-9]+)\.([0-9]+)\.([0-9]+)$') { return $null }
   return @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
 }
 
@@ -235,7 +235,7 @@ function Fetch-GitHubLatestRelease {
   $json = [System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
   $ver = ([string]$json.tag_name).Trim().TrimStart('v')
   if (-not (Parse-Semver $ver)) { throw "Invalid version in GitHub release" }
-  $notes = if ($null -ne $json.body) { ([string]$json.body).Trim().Replace("`r", " ").Replace("`n", " ") } else { "" }
+  $notes = if ($null -ne $json.body) { (([string]$json.body).Trim() -replace '[\r\n]+', ' ') } else { "" }
   return @{
     version = $ver
     notes = $notes.Substring(0, [Math]::Min(140, $notes.Length))
@@ -269,8 +269,25 @@ try {
       }
     }
     "check" {
+      $manifest = $null
       try {
         $manifest = Fetch-Manifest
+      } catch {
+        if ($_.Exception.Message -ne "HTTP 404") { throw }
+      }
+      if ($null -eq $manifest) {
+        $release = Fetch-GitHubLatestRelease
+        Write-NativeMessage @{
+          ok = $true
+          helperVersion = $HelperVersion
+          currentVersion = $currentVersion
+          latestVersion = [string]$release.version
+          updateAvailable = (Is-Newer $currentVersion ([string]$release.version))
+          notes = [string]$release.notes
+          signed = $false
+          sigReason = "update_manifest_missing"
+        }
+      } else {
         $sigCheck = Test-Signature $manifest $PinnedPublicKeyB64
         $notes = if ($null -ne $manifest.notes) { [string]$manifest.notes } else { "" }
         Write-NativeMessage @{
@@ -282,19 +299,6 @@ try {
           notes = $notes.Substring(0, [Math]::Min(140, $notes.Length))
           signed = [bool]$sigCheck.ok
           sigReason = [string]$sigCheck.reason
-        }
-      } catch {
-        if ($_.Exception.Message -ne "HTTP 404") { throw }
-        $release = Fetch-GitHubLatestRelease
-        Write-NativeMessage @{
-          ok = $true
-          helperVersion = $HelperVersion
-          currentVersion = $currentVersion
-          latestVersion = [string]$release.version
-          updateAvailable = (Is-Newer $currentVersion ([string]$release.version))
-          notes = [string]$release.notes
-          signed = $false
-          sigReason = "update_manifest_missing"
         }
       }
     }

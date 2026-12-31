@@ -67,6 +67,32 @@ jobs:
             --url "https://github.com/Utkarshchaudhary009/my-browser/releases/download/${TAG}/my-browser-extension.zip" \
             --out dist/update.json \
             --require-signature
+      - name: Verify update manifest signature against pinned key
+        run: |
+          node --input-type=module -e '
+            import { verify } from "node:crypto";
+            import { readFileSync } from "node:fs";
+            import { buildCanonicalPayload } from "./scripts/sign-update.mjs";
+            const pySource = readFileSync("updater/my_browser_updater.py", "utf8");
+            const pyMatch = pySource.match(/PINNED_UPDATE_PUBLIC_KEY_B64 = \(([\s\S]*?)\)/);
+            if (!pyMatch) throw new Error("Missing PINNED_UPDATE_PUBLIC_KEY_B64");
+            const pyKey = [...pyMatch[1].matchAll(/"([^"]*)"/g)].map((m) => m[1]).join("");
+            const psSource = readFileSync("updater/my-browser-updater.ps1", "utf8");
+            const psMatch = psSource.match(/\$PinnedPublicKeyB64 = "([^"]*)"/);
+            if (!psMatch) throw new Error("Missing $PinnedPublicKeyB64");
+            if (pyKey !== psMatch[1] || !pyKey) throw new Error("Pinned public key mismatch");
+            const manifest = JSON.parse(readFileSync("dist/update.json", "utf8"));
+            if (!manifest.sig) throw new Error("Missing signature in dist/update.json");
+            const pubPem = `-----BEGIN PUBLIC KEY-----\n${pyKey.match(/.{1,64}/g).join("\n")}\n-----END PUBLIC KEY-----\n`;
+            const ok = verify(
+              "sha256",
+              Buffer.from(buildCanonicalPayload(manifest), "utf8"),
+              pubPem,
+              Buffer.from(manifest.sig, "base64"),
+            );
+            if (!ok) throw new Error("UPDATE_SIGNING_KEY does not match pinned public key");
+            console.log("Verified dist/update.json signature against pinned RSA-2048 key");
+          '
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

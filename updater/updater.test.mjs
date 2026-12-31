@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
 import {
   existsSync,
   mkdtempSync,
@@ -598,19 +598,28 @@ Write-Output "OK"
 
     assert.ok(pyKey.length > 100, "Python pinned public key is empty");
     assert.equal(pyKey, psKey, "Python and PowerShell pinned public keys must match");
+    const parsedKey = createPublicKey({
+      key: Buffer.from(pyKey, "base64"),
+      format: "der",
+      type: "spki",
+    });
+    assert.equal(parsedKey.asymmetricKeyType, "rsa");
     assert.ok(!pySource.includes("\u2014"), "Python updater contains em-dash");
     assert.ok(!ps1Source.includes("\u2014"), "PowerShell updater contains em-dash");
   });
 
   it("checks signing key before fetching on update and falls back cleanly on 404 check", async () => {
     const installDir = installCurrent("fallback-404", "0.3.0");
-    routes.delete("/update.json");
     routes.set("/releases/latest", {
       contentType: "application/json",
       body: JSON.stringify({
         tag_name: "v0.3.1",
-        body: "Fallback check notes\nsecond line",
+        body: "Fallback check notes\r\nsecond line",
       }),
+    });
+    routes.set("/server-error.json", (_req, res) => {
+      res.statusCode = 500;
+      res.end("boom");
     });
 
     const noKey404 = await sendNative(
@@ -636,6 +645,16 @@ Write-Output "OK"
     assert.equal(fallbackCheck.signed, false);
     assert.equal(fallbackCheck.sigReason, "update_manifest_missing");
     assert.equal(fallbackCheck.notes, "Fallback check notes second line");
+
+    const errorCheck = await sendNative(
+      { action: "check" },
+      makeEnv(installDir, {
+        MY_BROWSER_UPDATER_MANIFEST_URL: `${baseUrl}/server-error.json`,
+        MY_BROWSER_UPDATER_FALLBACK_API_URL: `${baseUrl}/releases/latest`,
+      }),
+    );
+    assert.equal(errorCheck.ok, false);
+    assert.equal(errorCheck.reason, "network_error");
   });
 
   it("rejects zips without matching key or valid version in install-extension.sh", { skip: process.platform === "win32" }, () => {

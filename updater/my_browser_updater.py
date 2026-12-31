@@ -55,7 +55,7 @@ MAX_MANIFEST_BYTES = 64 * 1024
 MAX_API_BYTES = 512 * 1024
 MAX_ZIP_BYTES = 10 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 25 * 1024 * 1024
-SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+SEMVER_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)$")
 
 
 def _config():
@@ -349,7 +349,7 @@ def _fetch_github_latest_release(cfg):
     version = str(data.get("tag_name", "")).strip().lstrip("v")
     if not _parse_semver(version):
         raise ValueError(f"Invalid version in GitHub release: {version}")
-    notes = str(data.get("body") or "").strip().replace("\r", " ").replace("\n", " ")
+    notes = re.sub(r"[\r\n]+", " ", str(data.get("body") or "").strip())
     return {"version": version, "notes": notes[:140]}
 
 
