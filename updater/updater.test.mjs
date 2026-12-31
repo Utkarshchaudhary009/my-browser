@@ -604,6 +604,7 @@ Write-Output "OK"
       type: "spki",
     });
     assert.equal(parsedKey.asymmetricKeyType, "rsa");
+    assert.equal(parsedKey.asymmetricKeyDetails?.modulusLength, 2048);
     assert.ok(!pySource.includes("\u2014"), "Python updater contains em-dash");
     assert.ok(!ps1Source.includes("\u2014"), "PowerShell updater contains em-dash");
   });
