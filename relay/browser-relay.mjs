@@ -6,9 +6,15 @@ const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const DEFAULT_EXT_PORT = 9223;
 const DEFAULT_CDP_PORT = 9222;
 const DEFAULT_AUTH_TIMEOUT_MS = 5000;
-const DEFAULT_COMMAND_TIMEOUT_MS = 30000;
-const DEFAULT_MAX_FRAME_SIZE = 16 * 1024 * 1024;
+const DEFAULT_COMMAND_TIMEOUT_MS = 45000;
+const DEFAULT_MAX_FRAME_SIZE = 64 * 1024 * 1024;
 const DEFAULT_PRE_AUTH_MAX_FRAME_SIZE = 4096;
+const MAX_DOWNLOAD_HISTORY = 20;
+const MAX_IDENTITY_NAME_LEN = 48;
+const MAX_IDENTITY_PLATFORM_LEN = 48;
+const MAX_IDENTITY_VERSION_LEN = 32;
+const DEVICE_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
+const MAX_CAPABILITIES = 24;
 const MAX_UNAUTH_EXT_SOCKETS = 8;
 const MIN_TOKEN_LENGTH = 16;
 const DEFAULT_ROOM = "default";
@@ -619,6 +625,77 @@ function parseCdpRoute(pathname) {
   return { room: DEFAULT_ROOM, subpath: pathname, prefix: "" };
 }
 
+function stripControlText(value, maxLen) {
+  return String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+function sanitizeIdentity(raw) {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const deviceId = stripControlText(raw.deviceId, 32);
+  if (deviceId && !DEVICE_ID_RE.test(deviceId)) {
+    return null;
+  }
+  const deviceName = stripControlText(raw.deviceName, MAX_IDENTITY_NAME_LEN);
+  const platform = stripControlText(raw.platform, MAX_IDENTITY_PLATFORM_LEN);
+  const browserVersion = stripControlText(raw.browserVersion, MAX_IDENTITY_VERSION_LEN);
+  if (!deviceId && !deviceName && !platform) {
+    return null;
+  }
+  return {
+    deviceId: deviceId || "",
+    deviceName: deviceName || "My Browser",
+    platform: platform || "Chrome",
+    browserVersion,
+  };
+}
+
+function sanitizeBrowserInfo(raw) {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const capabilities = Array.isArray(raw.capabilities)
+    ? raw.capabilities
+        .map((c) => stripControlText(c, 32))
+        .filter(Boolean)
+        .slice(0, MAX_CAPABILITIES)
+    : [];
+  return {
+    product: stripControlText(raw.product, 64) || "Chrome/Relay",
+    userAgent: stripControlText(raw.userAgent, 256) || "MyBrowserRelay/1.0",
+    protocolVersion: stripControlText(raw.protocolVersion, 16) || "1.3",
+    fullAccess: Boolean(raw.fullAccess),
+    capabilities,
+  };
+}
+
+function sanitizeDownload(raw) {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const rawName = stripControlText(raw.filename, 160);
+  const baseName = rawName.split(/[\\/]/).pop() || "";
+  return {
+    id: typeof raw.id === "number" || typeof raw.id === "string" ? String(raw.id).slice(0, 48) : "",
+    filename: baseName,
+    state: stripControlText(raw.state, 24) || "in_progress",
+    mime: stripControlText(raw.mime, 64),
+    totalBytes:
+      typeof raw.totalBytes === "number" && Number.isFinite(raw.totalBytes) && raw.totalBytes >= 0
+        ? Math.floor(raw.totalBytes)
+        : 0,
+    updatedAt:
+      typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt)
+        ? raw.updatedAt
+        : Date.now(),
+  };
+}
+
 function buildTargetInfo(tab, attached) {
   return {
     targetId: tab.targetId,
@@ -695,6 +772,10 @@ export async function startRelayServer(options = {}) {
         activeExtPaired: false,
         activeTokenDigest: null,
         activeTab: null,
+        tabs: new Map(),
+        identity: null,
+        browserInfo: null,
+        downloads: [],
         nextSessionSeq: 1,
         pendingCommands: new Map(),
         cdpClients: new Set(),
@@ -789,8 +870,37 @@ export async function startRelayServer(options = {}) {
     return sessionId;
   };
 
-  const rejectAllPending = (room, message) => {
+  const syncPrimaryTab = (room) => {
+    if (room.activeTab && room.tabs.has(room.activeTab.targetId)) {
+      room.activeTab = room.tabs.get(room.activeTab.targetId);
+      return;
+    }
+    const next = room.tabs.values().next().value ?? null;
+    room.activeTab = next;
+  };
+
+  const getRoomTab = (room, targetId) => {
+    if (!room) {
+      return null;
+    }
+    if (targetId && room.tabs.has(targetId)) {
+      return room.tabs.get(targetId);
+    }
+    return room.activeTab ?? room.tabs.values().next().value ?? null;
+  };
+
+  const getRoomTabList = (room) => {
+    if (!room) {
+      return [];
+    }
+    return Array.from(room.tabs.values());
+  };
+
+  const rejectAllPending = (room, message, targetId = null) => {
     for (const [relayId, entry] of room.pendingCommands.entries()) {
+      if (targetId !== null && entry.targetId !== targetId) {
+        continue;
+      }
       clearTimeout(entry.timer);
       room.pendingCommands.delete(relayId);
       if (entry.client.ws.isOpen()) {
@@ -840,6 +950,15 @@ export async function startRelayServer(options = {}) {
         continue;
       }
       if (client.mode === "browser") {
+        for (const [childSid, info] of client.childSessions.entries()) {
+          if (info.targetId === tab.targetId) {
+            client.childSessions.delete(childSid);
+            client.ws.sendJson({
+              method: "Target.detachedFromTarget",
+              params: { sessionId: childSid, targetId: info.childTargetId || tab.targetId },
+            });
+          }
+        }
         for (const [sessionId, targetId] of client.sessions.entries()) {
           if (targetId === tab.targetId) {
             client.sessions.delete(sessionId);
@@ -864,11 +983,85 @@ export async function startRelayServer(options = {}) {
     }
   };
 
+  const removeRoomTab = (room, targetId, reason = "Tab closed") => {
+    const prev = room.tabs.get(targetId);
+    if (!prev) {
+      return;
+    }
+    room.tabs.delete(targetId);
+    if (room.activeTab?.targetId === targetId) {
+      room.activeTab = null;
+      syncPrimaryTab(room);
+    }
+    rejectAllPending(room, reason, targetId);
+    notifyTabDetached(room, prev, reason);
+  };
+
   const clearActiveTab = (room, reason) => {
-    const prev = room.activeTab;
+    const existing = getRoomTabList(room);
+    room.tabs.clear();
     room.activeTab = null;
     rejectAllPending(room, reason);
-    notifyTabDetached(room, prev, reason);
+    for (const tab of existing) {
+      notifyTabDetached(room, tab, reason);
+    }
+  };
+
+  const clearRoomSessionState = (room) => {
+    room.identity = null;
+    room.browserInfo = null;
+    room.downloads = [];
+  };
+
+  const upsertRoomTab = (room, rawTab, { makePrimary = false } = {}) => {
+    const tabId = rawTab?.tabId;
+    if (typeof tabId !== "number" && typeof tabId !== "string") {
+      return null;
+    }
+    const targetId =
+      typeof rawTab.targetId === "string" && rawTab.targetId.trim()
+        ? rawTab.targetId.trim()
+        : `tab-${tabId}`;
+    const prev = room.tabs.get(targetId);
+    const next = {
+      tabId,
+      targetId,
+      title: typeof rawTab.title === "string" ? rawTab.title : prev?.title || "",
+      url: typeof rawTab.url === "string" ? rawTab.url : prev?.url || "",
+      dialogBlocked:
+        typeof rawTab.dialogBlocked === "boolean"
+          ? rawTab.dialogBlocked
+          : Boolean(prev?.dialogBlocked),
+    };
+    const isNew = !prev;
+    room.tabs.set(targetId, next);
+    if (makePrimary || !room.activeTab) {
+      room.activeTab = next;
+    } else if (room.activeTab.targetId === targetId) {
+      room.activeTab = next;
+    }
+    if (isNew) {
+      notifyTabAttached(room, next);
+    } else {
+      for (const client of room.cdpClients) {
+        if (
+          client.mode === "browser" &&
+          client.discoverTargets &&
+          client.ws.isOpen()
+        ) {
+          client.ws.sendJson({
+            method: "Target.targetInfoChanged",
+            params: {
+              targetInfo: buildTargetInfo(
+                next,
+                hasSessionForTarget(client, next.targetId),
+              ),
+            },
+          });
+        }
+      }
+    }
+    return next;
   };
 
   const revokeRoom = (roomId) => {
@@ -893,6 +1086,7 @@ export async function startRelayServer(options = {}) {
       room.activeExt = null;
       room.activeExtPaired = false;
       room.activeTokenDigest = null;
+      clearRoomSessionState(room);
       clearActiveTab(room, "Room token revoked");
       stale.close(4001, "Token revoked");
     }
@@ -1072,6 +1266,66 @@ export async function startRelayServer(options = {}) {
         conn.sendJson({ type: "pong" });
         return;
       }
+      if (msg.type === "identity") {
+        const sanitized = sanitizeIdentity(msg);
+        if (sanitized) {
+          extRoom.identity = sanitized;
+        }
+        return;
+      }
+      if (msg.type === "browser_info") {
+        const info = sanitizeBrowserInfo(msg);
+        if (info) {
+          extRoom.browserInfo = info;
+        }
+        return;
+      }
+      if (msg.type === "download") {
+        const item = sanitizeDownload(msg.download ?? msg);
+        if (item) {
+          const existingIdx = item.id
+            ? extRoom.downloads.findIndex((d) => d.id === item.id)
+            : -1;
+          if (existingIdx >= 0) {
+            extRoom.downloads[existingIdx] = item;
+          } else {
+            extRoom.downloads.unshift(item);
+            if (extRoom.downloads.length > MAX_DOWNLOAD_HISTORY) {
+              extRoom.downloads.length = MAX_DOWNLOAD_HISTORY;
+            }
+          }
+        }
+        return;
+      }
+      if (msg.type === "dialog") {
+        const targetId =
+          typeof msg.targetId === "string" && msg.targetId.trim()
+            ? msg.targetId.trim()
+            : typeof msg.tabId === "number" || typeof msg.tabId === "string"
+              ? `tab-${msg.tabId}`
+              : extRoom.activeTab?.targetId;
+        const tab = targetId ? extRoom.tabs.get(targetId) : null;
+        if (tab) {
+          tab.dialogBlocked = Boolean(msg.open);
+        }
+        return;
+      }
+      if (msg.type === "tabs" && Array.isArray(msg.tabs)) {
+        const seen = new Set();
+        for (const rawTab of msg.tabs) {
+          const saved = upsertRoomTab(extRoom, rawTab, { makePrimary: false });
+          if (saved) {
+            seen.add(saved.targetId);
+          }
+        }
+        for (const existingId of Array.from(extRoom.tabs.keys())) {
+          if (!seen.has(existingId)) {
+            removeRoomTab(extRoom, existingId, "Tab detached");
+          }
+        }
+        syncPrimaryTab(extRoom);
+        return;
+      }
       if (msg.type === "tab") {
         const tabId = msg.tabId;
         if (typeof tabId !== "number" && typeof tabId !== "string") {
@@ -1081,41 +1335,44 @@ export async function startRelayServer(options = {}) {
           typeof msg.targetId === "string" && msg.targetId.trim()
             ? msg.targetId.trim()
             : `tab-${tabId}`;
-        const prevTargetId = extRoom.activeTab?.targetId ?? null;
-        const isNewTab = prevTargetId !== targetId;
-        if (prevTargetId && isNewTab) {
-          clearActiveTab(extRoom, "Tab switched");
-        }
-        extRoom.activeTab = {
-          tabId,
-          targetId,
-          title: typeof msg.title === "string" ? msg.title : "",
-          url: typeof msg.url === "string" ? msg.url : "",
-        };
-        if (isNewTab) {
-          notifyTabAttached(extRoom, extRoom.activeTab);
-        } else {
-          for (const client of extRoom.cdpClients) {
-            if (
-              client.mode === "browser" &&
-              client.discoverTargets &&
-              client.ws.isOpen()
-            ) {
-              client.ws.sendJson({
-                method: "Target.targetInfoChanged",
-                params: {
-                  targetInfo: buildTargetInfo(
-                    extRoom.activeTab,
-                    hasSessionForTarget(client, extRoom.activeTab.targetId),
-                  ),
-                },
-              });
-            }
+        if (!extRoom.browserInfo?.fullAccess) {
+          const prevTargetId = extRoom.activeTab?.targetId ?? null;
+          if (prevTargetId && prevTargetId !== targetId) {
+            clearActiveTab(extRoom, "Tab switched");
           }
+        }
+        upsertRoomTab(extRoom, { ...msg, targetId }, { makePrimary: true });
+        return;
+      }
+      if (msg.type === "tab_removed") {
+        const targetId =
+          typeof msg.targetId === "string" && msg.targetId.trim()
+            ? msg.targetId.trim()
+            : typeof msg.tabId === "number" || typeof msg.tabId === "string"
+              ? `tab-${msg.tabId}`
+              : "";
+        if (targetId) {
+          removeRoomTab(
+            extRoom,
+            targetId,
+            typeof msg.reason === "string" ? msg.reason : "Tab closed",
+          );
         }
         return;
       }
       if (msg.type === "detached") {
+        if (msg.targetId || msg.tabId !== undefined) {
+          const targetId =
+            typeof msg.targetId === "string" && msg.targetId.trim()
+              ? msg.targetId.trim()
+              : `tab-${msg.tabId}`;
+          removeRoomTab(
+            extRoom,
+            targetId,
+            typeof msg.reason === "string" ? msg.reason : "Tab detached",
+          );
+          return;
+        }
         clearActiveTab(
           extRoom,
           typeof msg.reason === "string" ? msg.reason : "Tab detached",
@@ -1154,21 +1411,79 @@ export async function startRelayServer(options = {}) {
         return;
       }
       if (msg.type === "cdp_event" && typeof msg.method === "string") {
-        if (!extRoom.activeTab) {
+        const eventTargetId =
+          typeof msg.targetId === "string" && msg.targetId.trim()
+            ? msg.targetId.trim()
+            : typeof msg.tabId === "number" || typeof msg.tabId === "string"
+              ? `tab-${msg.tabId}`
+              : extRoom.activeTab?.targetId;
+        const eventTab = eventTargetId ? extRoom.tabs.get(eventTargetId) : null;
+        if (!eventTab) {
           return;
         }
         const params = msg.params ?? {};
+        const childSessionId =
+          typeof msg.childSessionId === "string" && msg.childSessionId.trim()
+            ? msg.childSessionId.trim()
+            : "";
+        if (msg.method === "Page.javascriptDialogOpening") {
+          eventTab.dialogBlocked = true;
+        } else if (msg.method === "Page.javascriptDialogClosed") {
+          eventTab.dialogBlocked = false;
+        }
         for (const client of extRoom.cdpClients) {
           if (!client.ws.isOpen()) {
             continue;
           }
           if (client.mode === "page") {
-            if (client.targetId === extRoom.activeTab.targetId) {
-              client.ws.sendJson({ method: msg.method, params });
+            if (client.targetId === eventTab.targetId) {
+              const out = { method: msg.method, params };
+              if (childSessionId) {
+                out.sessionId = childSessionId;
+              }
+              client.ws.sendJson(out);
             }
           } else {
+            if (
+              msg.method === "Target.attachedToTarget" &&
+              typeof params.sessionId === "string" &&
+              params.sessionId
+            ) {
+              client.childSessions.set(params.sessionId, {
+                targetId: eventTab.targetId,
+                tabId: eventTab.tabId,
+                childTargetId: params.targetInfo?.targetId || "",
+              });
+              client.ws.sendJson({
+                method: msg.method,
+                params,
+              });
+              continue;
+            }
+            if (
+              msg.method === "Target.detachedFromTarget" &&
+              typeof params.sessionId === "string" &&
+              client.childSessions.has(params.sessionId)
+            ) {
+              client.childSessions.delete(params.sessionId);
+              client.ws.sendJson({
+                method: msg.method,
+                params,
+              });
+              continue;
+            }
+            if (childSessionId) {
+              if (hasSessionForTarget(client, eventTab.targetId)) {
+                client.ws.sendJson({
+                  sessionId: childSessionId,
+                  method: msg.method,
+                  params,
+                });
+              }
+              continue;
+            }
             for (const [sessionId, targetId] of client.sessions.entries()) {
-              if (targetId === extRoom.activeTab.targetId) {
+              if (targetId === eventTab.targetId) {
                 client.ws.sendJson({ sessionId, method: msg.method, params });
               }
             }
@@ -1208,6 +1523,7 @@ export async function startRelayServer(options = {}) {
             extRoom.activeExt = null;
             extRoom.activeExtPaired = false;
             extRoom.activeTokenDigest = null;
+            clearRoomSessionState(extRoom);
             clearActiveTab(extRoom, "Replaced by new extension connection");
             stale.close(4000, "Replaced by new connection");
           }
@@ -1228,6 +1544,7 @@ export async function startRelayServer(options = {}) {
           extRoom.activeExt = null;
           extRoom.activeExtPaired = false;
           extRoom.activeTokenDigest = null;
+          clearRoomSessionState(extRoom);
           clearActiveTab(extRoom, "Browser extension disconnected");
           log(`[my-browser] extension disconnected room=${extRoom.id}`);
         }
@@ -1255,10 +1572,10 @@ export async function startRelayServer(options = {}) {
         jsonRpcResult(
           id,
           {
-            protocolVersion: "1.3",
-            product: "Chrome/Relay",
+            protocolVersion: room.browserInfo?.protocolVersion || "1.3",
+            product: room.browserInfo?.product || "Chrome/Relay",
             revision: "0",
-            userAgent: "MyBrowserRelay/1.0",
+            userAgent: room.browserInfo?.userAgent || "MyBrowserRelay/1.0",
             jsVersion: "",
           },
           sessionId,
@@ -1273,25 +1590,22 @@ export async function startRelayServer(options = {}) {
     }
 
     if (method === "Target.getTargets") {
-      const targetInfos = room.activeTab
-        ? [
-            buildTargetInfo(
-              room.activeTab,
-              client.mode === "page" ||
-                hasSessionForTarget(client, room.activeTab.targetId),
-            ),
-          ]
-        : [];
+      const targetInfos = getRoomTabList(room).map((tab) =>
+        buildTargetInfo(
+          tab,
+          (client.mode === "page" && client.targetId === tab.targetId) ||
+            hasSessionForTarget(client, tab.targetId),
+        ),
+      );
       client.ws.sendJson(jsonRpcResult(id, { targetInfos }, sessionId));
       return;
     }
 
     if (method === "Target.getTargetInfo") {
-      const requestedId = params.targetId;
-      if (
-        !room.activeTab ||
-        (requestedId && requestedId !== room.activeTab.targetId)
-      ) {
+      const requestedId =
+        params.targetId || (client.mode === "page" ? client.targetId : undefined);
+      const tab = requestedId ? room.tabs.get(requestedId) : room.activeTab;
+      if (!tab) {
         client.ws.sendJson(
           jsonRpcError(id, -32000, "Target not found.", sessionId),
         );
@@ -1302,9 +1616,9 @@ export async function startRelayServer(options = {}) {
           id,
           {
             targetInfo: buildTargetInfo(
-              room.activeTab,
-              client.mode === "page" ||
-                hasSessionForTarget(client, room.activeTab.targetId),
+              tab,
+              (client.mode === "page" && client.targetId === tab.targetId) ||
+                hasSessionForTarget(client, tab.targetId),
             ),
           },
           sessionId,
@@ -1316,16 +1630,18 @@ export async function startRelayServer(options = {}) {
     if (method === "Target.setDiscoverTargets") {
       client.discoverTargets = Boolean(params.discover);
       client.ws.sendJson(jsonRpcResult(id, {}, sessionId));
-      if (client.discoverTargets && room.activeTab) {
-        client.ws.sendJson({
-          method: "Target.targetCreated",
-          params: {
-            targetInfo: buildTargetInfo(
-              room.activeTab,
-              hasSessionForTarget(client, room.activeTab.targetId),
-            ),
-          },
-        });
+      if (client.discoverTargets) {
+        for (const tab of getRoomTabList(room)) {
+          client.ws.sendJson({
+            method: "Target.targetCreated",
+            params: {
+              targetInfo: buildTargetInfo(
+                tab,
+                hasSessionForTarget(client, tab.targetId),
+              ),
+            },
+          });
+        }
       }
       return;
     }
@@ -1333,46 +1649,38 @@ export async function startRelayServer(options = {}) {
     if (method === "Target.setAutoAttach") {
       client.autoAttach = Boolean(params.autoAttach);
       client.ws.sendJson(jsonRpcResult(id, {}, sessionId));
-      if (
-        client.autoAttach &&
-        client.mode === "browser" &&
-        room.activeTab &&
-        !hasSessionForTarget(client, room.activeTab.targetId)
-      ) {
-        const newSessionId = attachClientToTarget(
-          room,
-          client,
-          room.activeTab.targetId,
-        );
-        client.ws.sendJson({
-          method: "Target.attachedToTarget",
-          params: {
-            sessionId: newSessionId,
-            targetInfo: buildTargetInfo(room.activeTab, true),
-            waitingForDebugger: false,
-          },
-        });
+      if (client.autoAttach && client.mode === "browser") {
+        for (const tab of getRoomTabList(room)) {
+          if (!hasSessionForTarget(client, tab.targetId)) {
+            const newSessionId = attachClientToTarget(room, client, tab.targetId);
+            client.ws.sendJson({
+              method: "Target.attachedToTarget",
+              params: {
+                sessionId: newSessionId,
+                targetInfo: buildTargetInfo(tab, true),
+                waitingForDebugger: false,
+              },
+            });
+          }
+        }
       }
       return;
     }
 
     if (method === "Target.attachToTarget") {
-      if (!room.activeTab || params.targetId !== room.activeTab.targetId) {
+      const targetTab = params.targetId ? room.tabs.get(params.targetId) : null;
+      if (!targetTab) {
         client.ws.sendJson(
           jsonRpcError(id, -32000, "No matching attached target.", sessionId),
         );
         return;
       }
-      const newSessionId = attachClientToTarget(
-        room,
-        client,
-        room.activeTab.targetId,
-      );
+      const newSessionId = attachClientToTarget(room, client, targetTab.targetId);
       client.ws.sendJson({
         method: "Target.attachedToTarget",
         params: {
           sessionId: newSessionId,
-          targetInfo: buildTargetInfo(room.activeTab, true),
+          targetInfo: buildTargetInfo(targetTab, true),
           waitingForDebugger: false,
         },
       });
@@ -1384,6 +1692,54 @@ export async function startRelayServer(options = {}) {
 
     if (method === "Target.detachFromTarget") {
       const targetSession = params.sessionId ?? sessionId;
+      if (targetSession && client.childSessions.has(targetSession)) {
+        const child = client.childSessions.get(targetSession);
+        client.childSessions.delete(targetSession);
+        if (room.activeExt && room.activeExt.isOpen()) {
+          const relayId = nextRelayCmdId++;
+          const timer = setTimeout(() => {
+            const entry = room.pendingCommands.get(relayId);
+            if (!entry) {
+              return;
+            }
+            room.pendingCommands.delete(relayId);
+            if (entry.client.ws.isOpen()) {
+              entry.client.ws.sendJson(
+                jsonRpcError(
+                  entry.id,
+                  -32000,
+                  `CDP command timed out after ${commandTimeoutMs}ms: ${method}`,
+                  entry.sessionId,
+                ),
+              );
+            }
+          }, commandTimeoutMs);
+          room.pendingCommands.set(relayId, {
+            client,
+            id,
+            sessionId,
+            targetId: child.targetId,
+            timer,
+          });
+          const sent = room.activeExt.sendJson({
+            type: "cdp_command",
+            id: relayId,
+            targetId: child.targetId,
+            tabId: child.tabId,
+            childSessionId: targetSession,
+            method,
+            params,
+          });
+          if (!sent) {
+            clearTimeout(timer);
+            room.pendingCommands.delete(relayId);
+            client.ws.sendJson(
+              jsonRpcError(id, -32000, "Browser extension connection is not writable.", sessionId),
+            );
+          }
+          return;
+        }
+      }
       if (targetSession && client.sessions.has(targetSession)) {
         const targetId = client.sessions.get(targetSession);
         client.sessions.delete(targetSession);
@@ -1397,7 +1753,89 @@ export async function startRelayServer(options = {}) {
     }
 
     if (method === "Target.createTarget") {
-      if (!room.activeExt || !room.activeExt.isOpen() || !room.activeTab) {
+      if (!room.activeExt || !room.activeExt.isOpen()) {
+        client.ws.sendJson(
+          jsonRpcError(
+            id,
+            -32000,
+            "No browser extension is connected. Share a tab from the My Browser extension.",
+            sessionId,
+          ),
+        );
+        return;
+      }
+      const requestedUrl =
+        typeof params.url === "string" ? params.url.trim() : "";
+      if (requestedUrl && requestedUrl !== "about:blank") {
+        let parsedUrl;
+        try {
+          parsedUrl = new URL(requestedUrl);
+        } catch {
+          client.ws.sendJson(
+            jsonRpcError(id, -32000, "Invalid target URL.", sessionId),
+          );
+          return;
+        }
+        if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+          client.ws.sendJson(
+            jsonRpcError(
+              id,
+              -32000,
+              "Only http:// and https:// target URLs are allowed.",
+              sessionId,
+            ),
+          );
+          return;
+        }
+      }
+      if (room.browserInfo?.fullAccess) {
+        const relayId = nextRelayCmdId++;
+        const timer = setTimeout(() => {
+          const entry = room.pendingCommands.get(relayId);
+          if (!entry) {
+            return;
+          }
+          room.pendingCommands.delete(relayId);
+          if (entry.client.ws.isOpen()) {
+            entry.client.ws.sendJson(
+              jsonRpcError(
+                entry.id,
+                -32000,
+                `CDP command timed out after ${commandTimeoutMs}ms: Target.createTarget`,
+                entry.sessionId,
+              ),
+            );
+          }
+        }, commandTimeoutMs);
+        room.pendingCommands.set(relayId, {
+          client,
+          id,
+          sessionId,
+          targetId: null,
+          timer,
+        });
+        const sent = room.activeExt.sendJson({
+          type: "create_target",
+          id: relayId,
+          url: requestedUrl || "about:blank",
+          newWindow: Boolean(params.newWindow),
+          background: Boolean(params.background),
+        });
+        if (!sent) {
+          clearTimeout(timer);
+          room.pendingCommands.delete(relayId);
+          client.ws.sendJson(
+            jsonRpcError(
+              id,
+              -32000,
+              "Browser extension connection is not writable.",
+              sessionId,
+            ),
+          );
+        }
+        return;
+      }
+      if (!room.activeTab) {
         client.ws.sendJson(
           jsonRpcError(
             id,
@@ -1408,8 +1846,6 @@ export async function startRelayServer(options = {}) {
         );
         return;
       }
-      const requestedUrl =
-        typeof params.url === "string" ? params.url.trim() : "";
       if (
         !requestedUrl ||
         requestedUrl === "about:blank" ||
@@ -1417,26 +1853,6 @@ export async function startRelayServer(options = {}) {
       ) {
         client.ws.sendJson(
           jsonRpcResult(id, { targetId: room.activeTab.targetId }, sessionId),
-        );
-        return;
-      }
-      let parsedUrl;
-      try {
-        parsedUrl = new URL(requestedUrl);
-      } catch {
-        client.ws.sendJson(
-          jsonRpcError(id, -32000, "Invalid target URL.", sessionId),
-        );
-        return;
-      }
-      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-        client.ws.sendJson(
-          jsonRpcError(
-            id,
-            -32000,
-            "Single-tab relay mode: only http:// and https:// target URLs are allowed.",
-            sessionId,
-          ),
         );
         return;
       }
@@ -1463,12 +1879,15 @@ export async function startRelayServer(options = {}) {
         client,
         id,
         sessionId,
+        targetId,
         timer,
         mapResult: () => ({ targetId }),
       });
       const sent = room.activeExt.sendJson({
         type: "cdp_command",
         id: navRelayId,
+        targetId,
+        tabId: room.activeTab.tabId,
         method: "Page.navigate",
         params: { url: requestedUrl },
       });
@@ -1488,40 +1907,158 @@ export async function startRelayServer(options = {}) {
     }
 
     if (method === "Target.closeTarget") {
-      client.ws.sendJson(
-        jsonRpcError(
-          id,
-          -32000,
-          "Single-tab relay mode: Target.closeTarget is not supported.",
-          sessionId,
-        ),
-      );
+      if (!room.browserInfo?.fullAccess) {
+        client.ws.sendJson(
+          jsonRpcError(
+            id,
+            -32000,
+            "Single-tab relay mode: Target.closeTarget is not supported.",
+            sessionId,
+          ),
+        );
+        return;
+      }
+      const targetTab = params.targetId ? room.tabs.get(params.targetId) : null;
+      if (!targetTab || !room.activeExt || !room.activeExt.isOpen()) {
+        client.ws.sendJson(
+          jsonRpcError(id, -32000, "Target not found.", sessionId),
+        );
+        return;
+      }
+      const relayId = nextRelayCmdId++;
+      const timer = setTimeout(() => {
+        const entry = room.pendingCommands.get(relayId);
+        if (!entry) {
+          return;
+        }
+        room.pendingCommands.delete(relayId);
+        if (entry.client.ws.isOpen()) {
+          entry.client.ws.sendJson(
+            jsonRpcError(
+              entry.id,
+              -32000,
+              `CDP command timed out after ${commandTimeoutMs}ms: Target.closeTarget`,
+              entry.sessionId,
+            ),
+          );
+        }
+      }, commandTimeoutMs);
+      room.pendingCommands.set(relayId, {
+        client,
+        id,
+        sessionId,
+        targetId: targetTab.targetId,
+        timer,
+      });
+      const sent = room.activeExt.sendJson({
+        type: "close_target",
+        id: relayId,
+        targetId: targetTab.targetId,
+        tabId: targetTab.tabId,
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        room.pendingCommands.delete(relayId);
+        client.ws.sendJson(
+          jsonRpcError(
+            id,
+            -32000,
+            "Browser extension connection is not writable.",
+            sessionId,
+          ),
+        );
+      }
       return;
     }
 
     if (method === "Target.activateTarget") {
-      if (!room.activeTab || params.targetId !== room.activeTab.targetId) {
+      const targetTab = params.targetId ? room.tabs.get(params.targetId) : null;
+      if (!targetTab) {
         client.ws.sendJson(
           jsonRpcError(id, -32000, "No matching attached target.", sessionId),
         );
         return;
       }
-      client.ws.sendJson(jsonRpcResult(id, {}, sessionId));
+      if (!room.browserInfo?.fullAccess) {
+        client.ws.sendJson(jsonRpcResult(id, {}, sessionId));
+        return;
+      }
+      if (!room.activeExt || !room.activeExt.isOpen()) {
+        client.ws.sendJson(
+          jsonRpcError(id, -32000, "Browser extension disconnected.", sessionId),
+        );
+        return;
+      }
+      const relayId = nextRelayCmdId++;
+      const timer = setTimeout(() => {
+        const entry = room.pendingCommands.get(relayId);
+        if (!entry) {
+          return;
+        }
+        room.pendingCommands.delete(relayId);
+        if (entry.client.ws.isOpen()) {
+          entry.client.ws.sendJson(
+            jsonRpcError(
+              entry.id,
+              -32000,
+              `CDP command timed out after ${commandTimeoutMs}ms: Target.activateTarget`,
+              entry.sessionId,
+            ),
+          );
+        }
+      }, commandTimeoutMs);
+      room.pendingCommands.set(relayId, {
+        client,
+        id,
+        sessionId,
+        targetId: targetTab.targetId,
+        timer,
+      });
+      const sent = room.activeExt.sendJson({
+        type: "activate_target",
+        id: relayId,
+        targetId: targetTab.targetId,
+        tabId: targetTab.tabId,
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        room.pendingCommands.delete(relayId);
+        client.ws.sendJson(
+          jsonRpcError(
+            id,
+            -32000,
+            "Browser extension connection is not writable.",
+            sessionId,
+          ),
+        );
+      }
       return;
     }
 
-    if (
-      client.mode === "browser" &&
-      sessionId !== undefined &&
-      !client.sessions.has(sessionId)
-    ) {
-      client.ws.sendJson(
-        jsonRpcError(id, -32001, "Session with given id not found.", sessionId),
-      );
-      return;
+    let resolvedTargetId = null;
+    let childSessionId = "";
+    if (client.mode === "page") {
+      resolvedTargetId = client.targetId;
+      if (sessionId) {
+        childSessionId = sessionId;
+      }
+    } else if (sessionId !== undefined) {
+      if (client.sessions.has(sessionId)) {
+        resolvedTargetId = client.sessions.get(sessionId);
+      } else if (client.childSessions.has(sessionId)) {
+        const child = client.childSessions.get(sessionId);
+        resolvedTargetId = child.targetId;
+        childSessionId = sessionId;
+      } else {
+        client.ws.sendJson(
+          jsonRpcError(id, -32001, "Session with given id not found.", sessionId),
+        );
+        return;
+      }
     }
 
-    if (!room.activeExt || !room.activeExt.isOpen() || !room.activeTab) {
+    const targetTab = getRoomTab(room, resolvedTargetId);
+    if (!room.activeExt || !room.activeExt.isOpen() || !targetTab) {
       client.ws.sendJson(
         jsonRpcError(
           id,
@@ -1552,13 +2089,25 @@ export async function startRelayServer(options = {}) {
       }
     }, commandTimeoutMs);
 
-    room.pendingCommands.set(relayId, { client, id, sessionId, timer });
-    const sent = room.activeExt.sendJson({
+    room.pendingCommands.set(relayId, {
+      client,
+      id,
+      sessionId,
+      targetId: targetTab.targetId,
+      timer,
+    });
+    const payload = {
       type: "cdp_command",
       id: relayId,
+      targetId: targetTab.targetId,
+      tabId: targetTab.tabId,
       method,
       params,
-    });
+    };
+    if (childSessionId) {
+      payload.childSessionId = childSessionId;
+    }
+    const sent = room.activeExt.sendJson(payload);
     if (!sent) {
       clearTimeout(timer);
       room.pendingCommands.delete(relayId);
@@ -1633,9 +2182,19 @@ export async function startRelayServer(options = {}) {
     if (req.method === "GET" && pathname === "/rooms") {
       const list = [];
       for (const room of rooms.values()) {
+        const tabs = getRoomTabList(room).map((t) => ({
+          targetId: t.targetId,
+          title: t.title,
+          url: t.url,
+          dialogBlocked: Boolean(t.dialogBlocked),
+        }));
         list.push({
           room: room.id,
           connected: room.activeExt !== null,
+          identity: room.identity,
+          fullAccess: Boolean(room.browserInfo?.fullAccess),
+          capabilities: room.browserInfo?.capabilities ?? [],
+          tabCount: tabs.length,
           tab: room.activeTab
             ? {
                 targetId: room.activeTab.targetId,
@@ -1643,6 +2202,8 @@ export async function startRelayServer(options = {}) {
                 url: room.activeTab.url,
               }
             : null,
+          tabs,
+          downloads: room.downloads,
         });
       }
       sendJsonHttp(res, 200, { rooms: list });
@@ -1661,9 +2222,9 @@ export async function startRelayServer(options = {}) {
 
     if (req.method === "GET" && route.subpath === "/json/version") {
       sendJsonHttp(res, 200, {
-        Browser: "Chrome/Relay",
-        "Protocol-Version": "1.3",
-        "User-Agent": "MyBrowserRelay/1.0",
+        Browser: room?.browserInfo?.product || "Chrome/Relay",
+        "Protocol-Version": room?.browserInfo?.protocolVersion || "1.3",
+        "User-Agent": room?.browserInfo?.userAgent || "MyBrowserRelay/1.0",
         webSocketDebuggerUrl: `ws://127.0.0.1:${actualPort}${route.prefix}/devtools/browser/relay`,
       });
       return;
@@ -1673,22 +2234,21 @@ export async function startRelayServer(options = {}) {
       req.method === "GET" &&
       (route.subpath === "/json/list" || route.subpath === "/json")
     ) {
-      if (!room?.activeTab) {
-        sendJsonHttp(res, 200, []);
-        return;
-      }
-      sendJsonHttp(res, 200, [
-        {
+      const tabs = getRoomTabList(room);
+      sendJsonHttp(
+        res,
+        200,
+        tabs.map((tab) => ({
           description: "",
           devtoolsFrontendUrl: "",
-          id: room.activeTab.targetId,
-          targetId: room.activeTab.targetId,
-          title: room.activeTab.title,
+          id: tab.targetId,
+          targetId: tab.targetId,
+          title: tab.title,
           type: "page",
-          url: room.activeTab.url,
-          webSocketDebuggerUrl: `ws://127.0.0.1:${actualPort}${route.prefix}/devtools/page/${encodeURIComponent(room.activeTab.targetId)}`,
-        },
-      ]);
+          url: tab.url,
+          webSocketDebuggerUrl: `ws://127.0.0.1:${actualPort}${route.prefix}/devtools/page/${encodeURIComponent(tab.targetId)}`,
+        })),
+      );
       return;
     }
 
@@ -1739,7 +2299,7 @@ export async function startRelayServer(options = {}) {
         return;
       }
       room = getRoom(route.room, false);
-      if (!room?.activeTab || requested !== room.activeTab.targetId) {
+      if (!room?.tabs.has(requested)) {
         rejectUpgrade(socket, 404, "Not Found");
         return;
       }
@@ -1756,6 +2316,7 @@ export async function startRelayServer(options = {}) {
       discoverTargets: false,
       autoAttach: false,
       sessions: new Map(),
+      childSessions: new Map(),
       ws: null,
     };
 

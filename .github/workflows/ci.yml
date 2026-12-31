@@ -14,11 +14,13 @@ jobs:
         with:
           node-version: "24"
       - name: Run tests
-        run: node --test relay/browser-relay.test.mjs extension/updater.test.mjs updater/updater.test.mjs
+        run: node --test relay/browser-relay.test.mjs extension/identity.test.mjs extension/reconnect.test.mjs extension/updater.test.mjs updater/updater.test.mjs
       - name: Validate manifest and scripts
         run: |
           node -e 'JSON.parse(require("node:fs").readFileSync("extension/manifest.json", "utf8"))'
           node --check extension/updater.js
+          node --check extension/identity.js
+          node --check extension/reconnect.js
           node --check extension/background.js
           node --check extension/popup.js
           node --check extension/options.js

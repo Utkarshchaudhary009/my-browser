@@ -1,6 +1,8 @@
-importScripts("updater.js");
+importScripts("updater.js", "identity.js", "reconnect.js");
 
 const Updater = globalThis.MyBrowserUpdater;
+const Identity = globalThis.MyBrowserIdentity;
+const Reconnect = globalThis.MyBrowserReconnect;
 
 const DEFAULT_DISCOVERY_URL =
   "https://tubelens-neon.vercel.app/api/v1/tunnel-url?name=my-browser";
@@ -8,21 +10,44 @@ const TUNNEL_HOST_RE =
   /^https:\/\/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.trycloudflare\.com(?::\d{1,5})?$/;
 const MIN_TOKEN_LENGTH = 16;
 const KEEPALIVE_ALARM = "my-browser-keepalive";
+const RECONNECT_ALARM = "my-browser-reconnect";
 const UPDATE_ALARM = "my-browser-update-check";
 const KEEPALIVE_MS = 20000;
+const SCREENCAST_BACKPRESSURE_BYTES = 4 * 1024 * 1024;
+const BLOCKED_URL_PREFIXES = [
+  "chrome://",
+  "chrome-extension://",
+  "edge://",
+  "devtools://",
+  "view-source:",
+  "https://chromewebstore.google.com/",
+  "https://chrome.google.com/webstore",
+];
 
 let activeTabId = null;
 let connectingTabId = null;
 let activeTargetId = null;
 let activeTabInfo = { title: "", url: "" };
+let attachedTabs = new Map();
 let activeSocket = null;
 let isAuthed = false;
 let debuggerAttached = false;
 let keepaliveTimer = null;
+let reconnectTimer = null;
+let lastPingSentAt = 0;
+let latencyMs = null;
+let actionCount = 0;
 let connectSeq = 0;
 let inFlightCommands = 0;
 let badgeMode = "idle";
 let lastError = "";
+let fullAccess = true;
+let autoReconnect = true;
+let wantsConnected = false;
+let lastTargetTabId = null;
+let reconnectAttempt = 0;
+let nextRetryAt = 0;
+let identity = Identity.normalizeIdentity({}, getUserAgent());
 let updateInProgress = false;
 let updateCheckPromise = null;
 let hydratePromise = null;
@@ -38,11 +63,53 @@ let updateInfo = Updater.normalizeUpdateState(
   getCurrentVersion(),
 );
 
+function getUserAgent() {
+  try {
+    return typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
+  } catch {
+    return "";
+  }
+}
+
 function getCurrentVersion() {
   try {
     return chrome.runtime.getManifest().version || "0.0.0";
   } catch {
     return "0.0.0";
+  }
+}
+
+function extractChromeVersion(ua) {
+  const match = String(ua || "").match(/Chrome\/(\d+(?:\.\d+){1,3})/);
+  return match ? match[1] : "";
+}
+
+function isAttachableUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) {
+    return true;
+  }
+  const lower = rawUrl.toLowerCase();
+  for (const prefix of BLOCKED_URL_PREFIXES) {
+    if (lower.startsWith(prefix)) {
+      return false;
+    }
+  }
+  return (
+    lower.startsWith("http://") ||
+    lower.startsWith("https://") ||
+    lower === "about:blank"
+  );
+}
+
+function isAllowedCreateUrl(rawUrl) {
+  if (!rawUrl || rawUrl === "about:blank") {
+    return true;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
   }
 }
 
@@ -57,10 +124,30 @@ function setBadge(text, color, title) {
 function isBusySharing() {
   return (
     activeTabId !== null ||
+    attachedTabs.size > 0 ||
     connectingTabId !== null ||
     activeSocket !== null ||
     isAuthed
   );
+}
+
+function updateSharingBadge(roomName = "") {
+  if (!isAuthed) {
+    return;
+  }
+  badgeMode = "sharing";
+  const suffix = roomName && roomName !== "default" ? ` (room: ${roomName})` : "";
+  if (fullAccess) {
+    const count = attachedTabs.size;
+    const text = count > 0 ? String(Math.min(count, 99)) : "ALL";
+    setBadge(
+      text,
+      "#16a34a",
+      `My Browser — Full access (${count} tabs)${suffix}`,
+    );
+    return;
+  }
+  setBadge("ON", "#16a34a", `My Browser — Sharing this tab${suffix}`);
 }
 
 function applyIdleBadge() {
@@ -77,11 +164,14 @@ function applyIdleBadge() {
     );
     return;
   }
-  setBadge("", "#6b7280", "My Browser — Click to share this tab");
+  const idleTitle = fullAccess
+    ? "My Browser — Click to connect browser"
+    : "My Browser — Click to share this tab";
+  setBadge("", "#6b7280", idleTitle);
 }
 
 function refreshIdleBadge() {
-  if (badgeMode === "idle" && !isBusySharing()) {
+  if (badgeMode === "idle" && !isBusySharing() && !nextRetryAt) {
     applyIdleBadge();
   }
 }
@@ -109,6 +199,26 @@ async function persistUpdateState() {
   });
 }
 
+async function persistIdentity() {
+  await chrome.storage.local.set({
+    deviceId: identity.deviceId,
+    deviceName: identity.deviceName,
+    platform: identity.platform,
+    browserVersion: identity.browserVersion,
+  });
+}
+
+async function persistConnectionPrefs() {
+  await chrome.storage.local.set({
+    fullAccess,
+    autoReconnect,
+    wantsConnected,
+    lastTargetTabId,
+    reconnectAttempt,
+    nextRetryAt,
+  });
+}
+
 async function ensureHydrated() {
   if (hydratePromise) {
     return hydratePromise;
@@ -120,6 +230,16 @@ async function ensureHydrated() {
       "justUpdatedTo",
       "dismissedUpdateVersion",
       "pendingReloadVersion",
+      "deviceId",
+      "deviceName",
+      "platform",
+      "browserVersion",
+      "fullAccess",
+      "autoReconnect",
+      "wantsConnected",
+      "lastTargetTabId",
+      "reconnectAttempt",
+      "nextRetryAt",
     ]);
     const currentVersion = getCurrentVersion();
     const rawInfo =
@@ -187,6 +307,36 @@ async function ensureHydrated() {
     }
 
     updateInfo = normalized;
+
+    const ua = getUserAgent();
+    const hadDeviceId = Boolean(Identity.sanitizeDeviceId(stored.deviceId));
+    identity = Identity.normalizeIdentity(
+      {
+        deviceId: stored.deviceId,
+        deviceName: stored.deviceName,
+        platform: stored.platform,
+        browserVersion: stored.browserVersion || extractChromeVersion(ua),
+      },
+      ua,
+    );
+    if (!hadDeviceId) {
+      void persistIdentity();
+    }
+
+    fullAccess = stored.fullAccess !== false;
+    autoReconnect = stored.autoReconnect !== false;
+    wantsConnected = Boolean(stored.wantsConnected);
+    lastTargetTabId =
+      typeof stored.lastTargetTabId === "number" ? stored.lastTargetTabId : null;
+    reconnectAttempt =
+      typeof stored.reconnectAttempt === "number" && stored.reconnectAttempt >= 0
+        ? Math.floor(stored.reconnectAttempt)
+        : 0;
+    nextRetryAt =
+      typeof stored.nextRetryAt === "number" && stored.nextRetryAt > 0
+        ? stored.nextRetryAt
+        : 0;
+
     refreshIdleBadge();
   })();
   return hydratePromise;
@@ -466,9 +616,7 @@ async function applyUpdate({ auto = false } = {}) {
         version: pendingReloadVersion,
       };
     }
-    if (pendingReloadVersion) {
-      void chrome.storage.local.set({ pendingReloadVersion: "" });
-    }
+    void chrome.storage.local.set({ pendingReloadVersion: "" });
     const version = pendingReloadVersion;
     pendingReloadVersion = "";
     setTimeout(() => {
@@ -646,7 +794,7 @@ async function maybeAutoUpdateWhenIdle() {
     updateState: updateInfo.state,
     helperAvailable: updateInfo.helperAvailable,
     signed: updateInfo.signed,
-    isSharing: activeTabId !== null || activeSocket !== null || isAuthed,
+    isSharing: isBusySharing(),
     isConnecting: connectingTabId !== null,
     inFlightCommands,
     dismissedVersion: dismissedUpdateVersion,
@@ -688,12 +836,54 @@ function isValidDiscoveryUrl(raw) {
   }
 }
 
+function isPairedToken(token) {
+  return (
+    typeof token === "string" &&
+    token.trim().length >= MIN_TOKEN_LENGTH &&
+    token === token.trim()
+  );
+}
+
 function sendJson(msg) {
   if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
     activeSocket.send(JSON.stringify(msg));
     return true;
   }
   return false;
+}
+
+function sendIdentity() {
+  return sendJson({
+    type: "identity",
+    deviceId: identity.deviceId,
+    deviceName: identity.deviceName,
+    platform: identity.platform,
+    browserVersion: identity.browserVersion,
+  });
+}
+
+function sendBrowserInfo() {
+  const ua = getUserAgent();
+  const chromeVer = extractChromeVersion(ua);
+  const capabilities = fullAccess
+    ? [
+        "multi-tab",
+        "create-target",
+        "close-target",
+        "activate-target",
+        "child-sessions",
+        "dialogs",
+        "downloads",
+      ]
+    : ["single-tab"];
+  return sendJson({
+    type: "browser_info",
+    product: chromeVer ? `Chrome/${chromeVer}` : "Chrome/Extension",
+    userAgent: ua || "MyBrowserExtension/1.0",
+    protocolVersion: "1.3",
+    fullAccess,
+    capabilities,
+  });
 }
 
 function stopKeepalive() {
@@ -707,18 +897,138 @@ function stopKeepalive() {
 function startKeepalive() {
   stopKeepalive();
   keepaliveTimer = setInterval(() => {
+    lastPingSentAt = Date.now();
     sendJson({ type: "ping" });
   }, KEEPALIVE_MS);
   void chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
 }
 
+function clearReconnectSchedule({ resetAttempt = false } = {}) {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  void chrome.alarms.clear(RECONNECT_ALARM);
+  nextRetryAt = 0;
+  if (resetAttempt) {
+    reconnectAttempt = 0;
+  }
+}
+
+function scheduleReconnect(reason) {
+  if (!autoReconnect || !wantsConnected) {
+    return false;
+  }
+  const delayMs = Reconnect.getReconnectDelayMs(reconnectAttempt);
+  reconnectAttempt += 1;
+  nextRetryAt = Date.now() + delayMs;
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+  }
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void attemptReconnect();
+  }, delayMs);
+  void chrome.alarms.create(RECONNECT_ALARM, {
+    when: Date.now() + Math.max(delayMs, 30000),
+  });
+  badgeMode = "retrying";
+  const sec = Math.max(1, Math.round(delayMs / 1000));
+  setBadge(
+    "...",
+    "#d97706",
+    `My Browser — Waiting for runner (retry in ${sec}s)`,
+  );
+  lastError = reason || "Waiting for runner.";
+  void persistConnectionPrefs();
+  broadcastState();
+  return true;
+}
+
 async function detachDebuggerSafe(tabId) {
-  if (tabId === null) {
+  if (tabId === null || tabId === undefined) {
     return;
   }
   try {
     await chrome.debugger.detach({ tabId });
   } catch {}
+}
+
+async function detachAllTabs() {
+  const tabIds = Array.from(attachedTabs.keys());
+  if (tabIds.length === 0 && debuggerAttached && activeTabId !== null) {
+    tabIds.push(activeTabId);
+  }
+  attachedTabs.clear();
+  debuggerAttached = false;
+  for (const tid of tabIds) {
+    await detachDebuggerSafe(tid);
+  }
+}
+
+function syncActiveTabSummary() {
+  if (activeTabId !== null && attachedTabs.has(activeTabId)) {
+    const info = attachedTabs.get(activeTabId);
+    activeTargetId = info.targetId;
+    activeTabInfo = { title: info.title || "", url: info.url || "" };
+    return;
+  }
+  const first = attachedTabs.values().next().value;
+  if (first) {
+    activeTabId = first.tabId;
+    activeTargetId = first.targetId;
+    activeTabInfo = { title: first.title || "", url: first.url || "" };
+    return;
+  }
+  activeTabId = null;
+  activeTargetId = null;
+  activeTabInfo = { title: "", url: "" };
+}
+
+function serializeTabs() {
+  return Array.from(attachedTabs.values()).map((tab) => ({
+    tabId: tab.tabId,
+    targetId: tab.targetId,
+    title: tab.title || "",
+    url: tab.url || "",
+    dialogBlocked: Boolean(tab.dialogBlocked),
+  }));
+}
+
+async function attachSingleTab(tab, mySeq) {
+  if (!tab || tab.id === undefined || !isAttachableUrl(tab.url || "")) {
+    return null;
+  }
+  if (attachedTabs.has(tab.id)) {
+    const existing = attachedTabs.get(tab.id);
+    existing.title = tab.title || existing.title || "";
+    existing.url = tab.url || existing.url || "";
+    return existing;
+  }
+  try {
+    await chrome.debugger.attach({ tabId: tab.id }, "1.3");
+  } catch {
+    return null;
+  }
+  if (mySeq !== connectSeq) {
+    await detachDebuggerSafe(tab.id);
+    return null;
+  }
+  const entry = {
+    tabId: tab.id,
+    targetId: `tab-${tab.id}`,
+    title: tab.title || "",
+    url: tab.url || "",
+    dialogBlocked: false,
+  };
+  attachedTabs.set(tab.id, entry);
+  debuggerAttached = true;
+  if (activeTabId === null) {
+    activeTabId = entry.tabId;
+    activeTargetId = entry.targetId;
+    activeTabInfo = { title: entry.title, url: entry.url };
+  }
+  return entry;
 }
 
 function broadcastState() {
@@ -737,10 +1047,7 @@ async function getPopupStatus() {
     "room",
     "directRelayUrl",
   ]);
-  const paired =
-    typeof stored.token === "string" &&
-    stored.token.trim().length >= MIN_TOKEN_LENGTH &&
-    stored.token === stored.token.trim();
+  const paired = isPairedToken(stored.token);
   let state = "idle";
   if (!paired && !activeSocket && connectingTabId === null) {
     state = "unpaired";
@@ -748,6 +1055,8 @@ async function getPopupStatus() {
     state = "sharing";
   } else if (connectingTabId !== null || activeSocket) {
     state = "connecting";
+  } else if (nextRetryAt > 0 && wantsConnected && autoReconnect && paired) {
+    state = "retrying";
   } else if (lastError) {
     state = "error";
   }
@@ -759,6 +1068,15 @@ async function getPopupStatus() {
     directRelayUrl: stored.directRelayUrl || "",
     tabTitle: activeTabInfo.title || "",
     tabUrl: activeTabInfo.url || "",
+    tabCount: attachedTabs.size > 0 ? attachedTabs.size : activeTabId !== null ? 1 : 0,
+    fullAccess,
+    autoReconnect,
+    wantsConnected,
+    nextRetryAt,
+    reconnectAttempt,
+    latencyMs,
+    actionCount,
+    identity: { ...identity },
     lastError,
     dismissedUpdateVersion,
     updateInfo: {
@@ -768,21 +1086,37 @@ async function getPopupStatus() {
   };
 }
 
-async function disconnect(reason, badge = null) {
+async function disconnect(reason, badge = null, { clearWant = true, allowRetry = false, closeCode = 0 } = {}) {
   const mySeq = ++connectSeq;
   stopKeepalive();
+
+  const stored = await chrome.storage.local.get(["token"]);
+  const paired = isPairedToken(stored.token);
+  const shouldRetry =
+    allowRetry &&
+    Reconnect.shouldRetryClose({
+      closeCode,
+      autoReconnect,
+      wantsConnected,
+      reason,
+      paired,
+    });
+
+  if (clearWant && !shouldRetry) {
+    wantsConnected = false;
+    clearReconnectSchedule({ resetAttempt: true });
+    void persistConnectionPrefs();
+  }
 
   const sock = activeSocket;
   const tabId = activeTabId;
   const wasAttached = debuggerAttached;
 
   activeSocket = null;
-  activeTabId = null;
   connectingTabId = null;
-  activeTargetId = null;
-  activeTabInfo = { title: "", url: "" };
   isAuthed = false;
-  debuggerAttached = false;
+  latencyMs = null;
+  lastPingSentAt = 0;
 
   if (sock) {
     try {
@@ -793,14 +1127,34 @@ async function disconnect(reason, badge = null) {
     } catch {}
   }
 
-  if (wasAttached && tabId !== null) {
-    await detachDebuggerSafe(tabId);
+  if (wasAttached || attachedTabs.size > 0) {
+    if (attachedTabs.size > 0) {
+      await detachAllTabs();
+    } else if (tabId !== null) {
+      debuggerAttached = false;
+      await detachDebuggerSafe(tabId);
+    }
+  } else {
+    debuggerAttached = false;
   }
+
+  activeTabId = null;
+  activeTargetId = null;
+  activeTabInfo = { title: "", url: "" };
 
   if (mySeq !== connectSeq) {
     return false;
   }
 
+  if (shouldRetry) {
+    const friendly =
+      badge?.title?.replace(/^My Browser\s*[—-]\s*/, "") ||
+      "Waiting for runner.";
+    scheduleReconnect(friendly);
+    return false;
+  }
+
+  clearReconnectSchedule({ resetAttempt: false });
   if (badge) {
     badgeMode = "error";
     lastError = String(badge.title || "").replace(/^My Browser\s*[—-]\s*/, "");
@@ -842,12 +1196,148 @@ async function fetchRelayWsUrl(discoveryUrl) {
   return `wss://${parsed.host}/ext`;
 }
 
-async function connectTab(tab) {
+async function attemptReconnect() {
+  await ensureHydrated();
+  if (!wantsConnected || !autoReconnect || isBusySharing()) {
+    return;
+  }
+  let tab = null;
+  if (fullAccess) {
+    const allTabs = await chrome.tabs.query({}).catch(() => []);
+    tab = allTabs.find((t) => t?.active) || allTabs[0] || { id: 0, title: "", url: "about:blank" };
+  } else if (lastTargetTabId !== null) {
+    try {
+      tab = await chrome.tabs.get(lastTargetTabId);
+    } catch {
+      tab = null;
+    }
+    if (!tab) {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+      tab = tabs[0] || null;
+    }
+  } else {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+    tab = tabs[0] || null;
+  }
+  if (!tab || tab.id === undefined) {
+    scheduleReconnect("Open a web tab to reconnect.");
+    return;
+  }
+  await connectTab(tab, { isRetry: true });
+}
+
+async function handleExtensionControlMessage(msg, mySeq, sock) {
+  if (msg.type === "create_target") {
+    const url = typeof msg.url === "string" && msg.url.trim() ? msg.url.trim() : "about:blank";
+    if (!isAllowedCreateUrl(url)) {
+      sendJson({
+        type: "cdp_result",
+        id: msg.id,
+        error: { code: -32000, message: "Only http:// and https:// target URLs are allowed." },
+      });
+      return;
+    }
+    try {
+      let created = null;
+      if (msg.newWindow && chrome.windows?.create) {
+        const win = await chrome.windows.create({ url });
+        created = win?.tabs?.[0] || null;
+      } else {
+        created = await chrome.tabs.create({ url, active: !msg.background });
+      }
+      if (!created || created.id === undefined) {
+        throw new Error("Chrome did not return a created tab.");
+      }
+      const entry = await attachSingleTab(created, mySeq);
+      if (entry && mySeq === connectSeq && activeSocket === sock) {
+        sendJson({ type: "tab", ...entry });
+        updateSharingBadge();
+        broadcastState();
+      }
+      if (mySeq === connectSeq && activeSocket === sock) {
+        sendJson({
+          type: "cdp_result",
+          id: msg.id,
+          result: { targetId: entry ? entry.targetId : `tab-${created.id}` },
+        });
+      }
+    } catch (err) {
+      if (mySeq === connectSeq && activeSocket === sock) {
+        sendJson({
+          type: "cdp_result",
+          id: msg.id,
+          error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    }
+    return;
+  }
+
+  if (msg.type === "close_target") {
+    const tabId = Number(msg.tabId);
+    const targetId = typeof msg.targetId === "string" ? msg.targetId : `tab-${tabId}`;
+    try {
+      if (Number.isFinite(tabId) && chrome.tabs?.remove) {
+        attachedTabs.delete(tabId);
+        syncActiveTabSummary();
+        await detachDebuggerSafe(tabId);
+        await chrome.tabs.remove(tabId);
+      }
+      if (mySeq === connectSeq && activeSocket === sock) {
+        sendJson({ type: "cdp_result", id: msg.id, result: { success: true } });
+        sendJson({ type: "tab_removed", tabId, targetId, reason: "Target closed" });
+        updateSharingBadge();
+        broadcastState();
+      }
+    } catch (err) {
+      if (mySeq === connectSeq && activeSocket === sock) {
+        sendJson({
+          type: "cdp_result",
+          id: msg.id,
+          error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    }
+    return;
+  }
+
+  if (msg.type === "activate_target") {
+    const tabId = Number(msg.tabId);
+    try {
+      if (Number.isFinite(tabId)) {
+        const updated = await chrome.tabs.update(tabId, { active: true });
+        if (updated?.windowId !== undefined && chrome.windows?.update) {
+          await chrome.windows.update(updated.windowId, { focused: true }).catch(() => {});
+        }
+      }
+      if (mySeq === connectSeq && activeSocket === sock) {
+        sendJson({ type: "cdp_result", id: msg.id, result: {} });
+      }
+    } catch (err) {
+      if (mySeq === connectSeq && activeSocket === sock) {
+        sendJson({
+          type: "cdp_result",
+          id: msg.id,
+          error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    }
+  }
+}
+
+async function connectTab(tab, { isRetry = false } = {}) {
   const mySeq = ++connectSeq;
-  connectingTabId = tab.id;
+  if (!isRetry) {
+    clearReconnectSchedule({ resetAttempt: true });
+    actionCount = 0;
+  }
+  wantsConnected = true;
+  lastTargetTabId = typeof tab?.id === "number" ? tab.id : lastTargetTabId;
+  connectingTabId = typeof tab?.id === "number" ? tab.id : 0;
   lastError = "";
   badgeMode = "connecting";
   setBadge("...", "#d97706", "My Browser — Connecting...");
+  void persistConnectionPrefs();
   broadcastState();
 
   const stored = await chrome.storage.local.get([
@@ -862,8 +1352,11 @@ async function connectTab(tab) {
   const discoveryUrl = stored.discoveryUrl || DEFAULT_DISCOVERY_URL;
   const directRelayUrl = stored.directRelayUrl || "";
   const token = stored.token || "";
-  if (token.trim().length < MIN_TOKEN_LENGTH || token !== token.trim()) {
+  if (!isPairedToken(token)) {
     connectingTabId = null;
+    wantsConnected = false;
+    clearReconnectSchedule({ resetAttempt: true });
+    void persistConnectionPrefs();
     badgeMode = "error";
     lastError = "Pair in Settings first.";
     setBadge("!", "#dc2626", "My Browser — Pair in Options first");
@@ -891,8 +1384,12 @@ async function connectTab(tab) {
       return;
     }
     connectingTabId = null;
-    badgeMode = "error";
     const msg = err instanceof Error ? err.message : String(err);
+    if (autoReconnect && wantsConnected) {
+      scheduleReconnect(msg);
+      return;
+    }
+    badgeMode = "error";
     lastError = msg;
     setBadge("!", "#dc2626", `My Browser — ${msg}`);
     broadcastState();
@@ -906,34 +1403,55 @@ async function connectTab(tab) {
     return;
   }
 
-  try {
-    await chrome.debugger.attach({ tabId: tab.id }, "1.3");
-  } catch (err) {
-    if (mySeq !== connectSeq) {
+  attachedTabs.clear();
+  if (fullAccess) {
+    const allTabs = await chrome.tabs.query({}).catch(() => [tab]);
+    const list = Array.isArray(allTabs) && allTabs.length > 0 ? allTabs : [tab];
+    for (const candidate of list) {
+      await attachSingleTab(candidate, mySeq);
+      if (mySeq !== connectSeq) {
+        await detachAllTabs();
+        return;
+      }
+    }
+    syncActiveTabSummary();
+  } else {
+    try {
+      await chrome.debugger.attach({ tabId: tab.id }, "1.3");
+    } catch (err) {
+      if (mySeq !== connectSeq) {
+        return;
+      }
+      connectingTabId = null;
+      badgeMode = "error";
+      const msg = err instanceof Error ? err.message : String(err);
+      lastError = `Attach failed: ${msg}`;
+      setBadge("!", "#dc2626", `My Browser — Attach failed: ${msg}`);
+      broadcastState();
+      if (!maybePerformDeferredReload()) {
+        void maybeAutoUpdateWhenIdle();
+      }
       return;
     }
-    connectingTabId = null;
-    badgeMode = "error";
-    const msg = err instanceof Error ? err.message : String(err);
-    lastError = `Attach failed: ${msg}`;
-    setBadge("!", "#dc2626", `My Browser — Attach failed: ${msg}`);
-    broadcastState();
-    if (!maybePerformDeferredReload()) {
-      void maybeAutoUpdateWhenIdle();
+    if (mySeq !== connectSeq) {
+      await detachDebuggerSafe(tab.id);
+      return;
     }
-    return;
-  }
-
-  if (mySeq !== connectSeq) {
-    await detachDebuggerSafe(tab.id);
-    return;
+    const entry = {
+      tabId: tab.id,
+      targetId: `tab-${tab.id}`,
+      title: tab.title || "",
+      url: tab.url || "",
+      dialogBlocked: false,
+    };
+    attachedTabs.set(tab.id, entry);
+    activeTabId = entry.tabId;
+    activeTargetId = entry.targetId;
+    activeTabInfo = { title: entry.title, url: entry.url };
+    debuggerAttached = true;
   }
 
   connectingTabId = null;
-  activeTabId = tab.id;
-  activeTargetId = `tab-${tab.id}`;
-  activeTabInfo = { title: tab.title || "", url: tab.url || "" };
-  debuggerAttached = true;
 
   const sock = new WebSocket(wsUrl);
   activeSocket = sock;
@@ -961,38 +1479,78 @@ async function connectTab(tab) {
     if (msg.type === "auth_ok") {
       isAuthed = true;
       lastError = "";
-      badgeMode = "sharing";
+      clearReconnectSchedule({ resetAttempt: true });
+      void persistConnectionPrefs();
       startKeepalive();
-      sendJson({
-        type: "tab",
-        tabId: activeTabId,
-        targetId: activeTargetId,
-        title: activeTabInfo.title,
-        url: activeTabInfo.url,
-      });
-      const roomLabel =
-        typeof msg.room === "string" && msg.room && msg.room !== "default"
-          ? ` (room: ${msg.room})`
-          : "";
-      setBadge(
-        "ON",
-        "#16a34a",
-        `My Browser — Sharing this tab${roomLabel}`,
-      );
+      sendIdentity();
+      sendBrowserInfo();
+      if (fullAccess) {
+        sendJson({ type: "tabs", tabs: serializeTabs() });
+      } else if (activeTabId !== null) {
+        sendJson({
+          type: "tab",
+          tabId: activeTabId,
+          targetId: activeTargetId,
+          title: activeTabInfo.title,
+          url: activeTabInfo.url,
+        });
+      }
+      updateSharingBadge(typeof msg.room === "string" ? msg.room : "");
       broadcastState();
       return;
     }
 
     if (msg.type === "pong") {
+      if (lastPingSentAt > 0) {
+        latencyMs = Math.max(1, Date.now() - lastPingSentAt);
+        lastPingSentAt = 0;
+        broadcastState();
+      }
+      return;
+    }
+
+    if (
+      msg.type === "create_target" ||
+      msg.type === "close_target" ||
+      msg.type === "activate_target"
+    ) {
+      actionCount += 1;
+      inFlightCommands += 1;
+      try {
+        await handleExtensionControlMessage(msg, mySeq, sock);
+      } finally {
+        inFlightCommands = Math.max(0, inFlightCommands - 1);
+        if (inFlightCommands === 0) {
+          if (maybePerformDeferredReload()) {
+            return;
+          }
+          void maybeAutoUpdateWhenIdle();
+        }
+      }
       return;
     }
 
     if (msg.type === "cdp_command" && typeof msg.method === "string") {
-      const cmdTabId = activeTabId;
+      const cmdTabId =
+        typeof msg.tabId === "number"
+          ? msg.tabId
+          : activeTabId;
+      if (cmdTabId === null || cmdTabId === undefined) {
+        sendJson({
+          type: "cdp_result",
+          id: msg.id,
+          error: { code: -32000, message: "No attached tab." },
+        });
+        return;
+      }
+      const debuggee = msg.childSessionId
+        ? { tabId: cmdTabId, sessionId: msg.childSessionId }
+        : { tabId: cmdTabId };
+      actionCount += 1;
       inFlightCommands += 1;
       try {
         const result = await chrome.debugger.sendCommand(
-          { tabId: cmdTabId },
+          debuggee,
           msg.method,
           msg.params || {},
         );
@@ -1027,86 +1585,275 @@ async function connectTab(tab) {
       return;
     }
     if (!isAuthed) {
-      const hint =
-        event.code === 4001
-          ? "My Browser — Auth rejected (check token in Options)"
-          : `My Browser — Connection closed (${event.code})`;
-      void disconnect("ws_closed_before_auth", {
-        text: "!",
-        color: "#dc2626",
-        title: hint,
-      });
+      if (event.code === 4001) {
+        void disconnect(
+          "ws_closed_before_auth",
+          {
+            text: "!",
+            color: "#dc2626",
+            title: "My Browser — Auth rejected (check token in Options)",
+          },
+          { clearWant: true, allowRetry: false, closeCode: event.code },
+        );
+        return;
+      }
+      void disconnect(
+        "ws_closed_before_auth",
+        {
+          text: "!",
+          color: "#dc2626",
+          title: `My Browser — Connection closed (${event.code})`,
+        },
+        { clearWant: false, allowRetry: true, closeCode: event.code },
+      );
       return;
     }
     if (event.code === 4000) {
-      void disconnect("replaced_by_other_tab");
-      return;
-    }
-    if (event.code === 4001) {
-      void disconnect("session_revoked", {
-        text: "!",
-        color: "#dc2626",
-        title: "My Browser — Session revoked (re-pair in Options)",
+      void disconnect("replaced_by_other_tab", null, {
+        clearWant: true,
+        allowRetry: false,
+        closeCode: 4000,
       });
       return;
     }
-    void disconnect("ws_closed", {
-      text: "!",
-      color: "#dc2626",
-      title: `My Browser — Disconnected (${event.code})`,
-    });
+    if (event.code === 4001) {
+      void disconnect(
+        "session_revoked",
+        {
+          text: "!",
+          color: "#dc2626",
+          title: "My Browser — Session revoked (re-pair in Options)",
+        },
+        { clearWant: true, allowRetry: false, closeCode: 4001 },
+      );
+      return;
+    }
+    void disconnect(
+      "ws_closed",
+      {
+        text: "!",
+        color: "#dc2626",
+        title: `My Browser — Disconnected (${event.code})`,
+      },
+      { clearWant: false, allowRetry: true, closeCode: event.code },
+    );
   });
 
   sock.addEventListener("error", () => {
     if (mySeq !== connectSeq || activeSocket !== sock) {
       return;
     }
-    void disconnect("ws_error", {
-      text: "!",
-      color: "#dc2626",
-      title: "My Browser — WebSocket error",
-    });
+    void disconnect(
+      "ws_error",
+      {
+        text: "!",
+        color: "#dc2626",
+        title: "My Browser — WebSocket error",
+      },
+      { clearWant: false, allowRetry: true },
+    );
   });
 }
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (source.tabId !== activeTabId || !activeSocket || !isAuthed) {
+  if (!activeSocket || !isAuthed) {
     return;
   }
-  sendJson({ type: "cdp_event", method, params: params || {}, tabId: source.tabId });
+  const tabId = source.tabId;
+  const known = attachedTabs.get(tabId);
+  if (!known && tabId !== activeTabId) {
+    return;
+  }
+  if (
+    method === "Page.screencastFrame" &&
+    typeof activeSocket.bufferedAmount === "number" &&
+    activeSocket.bufferedAmount > SCREENCAST_BACKPRESSURE_BYTES
+  ) {
+    return;
+  }
+  const targetId = known ? known.targetId : activeTargetId;
+  const msg = {
+    type: "cdp_event",
+    method,
+    params: params || {},
+    tabId,
+    targetId,
+  };
+  if (source.sessionId) {
+    msg.childSessionId = source.sessionId;
+  }
+  sendJson(msg);
+
+  if (method === "Page.javascriptDialogOpening" && known) {
+    known.dialogBlocked = true;
+    sendJson({ type: "dialog", tabId, targetId, open: true });
+  } else if (method === "Page.javascriptDialogClosed" && known) {
+    known.dialogBlocked = false;
+    sendJson({ type: "dialog", tabId, targetId, open: false });
+  }
+
   if (method === "Page.frameNavigated" && params?.frame && !params.frame.parentId) {
     if (typeof params.frame.url === "string") {
-      activeTabInfo.url = params.frame.url;
+      if (known) {
+        known.url = params.frame.url;
+      }
+      if (tabId === activeTabId) {
+        activeTabInfo.url = params.frame.url;
+      }
       sendJson({
         type: "tab",
-        tabId: activeTabId,
-        targetId: activeTargetId,
-        title: activeTabInfo.title,
-        url: activeTabInfo.url,
+        tabId,
+        targetId,
+        title: known ? known.title : activeTabInfo.title,
+        url: params.frame.url,
       });
     }
   }
 });
 
-chrome.debugger.onDetach.addListener((source) => {
-  if (source.tabId !== activeTabId) {
+chrome.debugger.onDetach.addListener((source, reason) => {
+  const tabId = source.tabId;
+  if (reason === "canceled_by_user") {
+    debuggerAttached = false;
+    void disconnect("canceled_by_user", null, { clearWant: true, allowRetry: false });
     return;
   }
-  debuggerAttached = false;
-  void disconnect("debugger_detached");
-});
-
-chrome.tabs.onRemoved.addListener((tabId) => {
+  if (fullAccess && isAuthed && activeSocket) {
+    const known = attachedTabs.get(tabId);
+    if (!known) {
+      return;
+    }
+    attachedTabs.delete(tabId);
+    syncActiveTabSummary();
+    sendJson({ type: "tab_removed", tabId, targetId: known.targetId, reason: reason || "detached" });
+    updateSharingBadge();
+    broadcastState();
+    return;
+  }
   if (tabId !== activeTabId) {
     return;
   }
   debuggerAttached = false;
-  void disconnect("tab_closed");
+  void disconnect("debugger_detached", null, { clearWant: true, allowRetry: false });
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (fullAccess && isAuthed && activeSocket) {
+    const known = attachedTabs.get(tabId);
+    if (!known) {
+      return;
+    }
+    attachedTabs.delete(tabId);
+    syncActiveTabSummary();
+    sendJson({ type: "tab_removed", tabId, targetId: known.targetId, reason: "tab_closed" });
+    updateSharingBadge();
+    broadcastState();
+    return;
+  }
+  if (tabId !== activeTabId) {
+    return;
+  }
+  debuggerAttached = false;
+  void disconnect("tab_closed", null, { clearWant: true, allowRetry: false });
+});
+
+chrome.tabs.onCreated?.addListener((tab) => {
+  if (!fullAccess || !isAuthed || !activeSocket || !tab || tab.id === undefined) {
+    return;
+  }
+  if (!isAttachableUrl(tab.url || "")) {
+    return;
+  }
+  const mySeq = connectSeq;
+  void attachSingleTab(tab, mySeq).then((entry) => {
+    if (entry && mySeq === connectSeq && isAuthed && activeSocket) {
+      sendJson({ type: "tab", ...entry });
+      updateSharingBadge();
+      broadcastState();
+    }
+  });
+});
+
+chrome.tabs.onUpdated?.addListener((tabId, changeInfo, tab) => {
+  if (!isAuthed || !activeSocket) {
+    return;
+  }
+  const known = attachedTabs.get(tabId);
+  if (known) {
+    let changed = false;
+    if (typeof changeInfo.title === "string" && changeInfo.title !== known.title) {
+      known.title = changeInfo.title;
+      changed = true;
+    }
+    if (typeof changeInfo.url === "string" && changeInfo.url !== known.url) {
+      known.url = changeInfo.url;
+      changed = true;
+    }
+    if (changed) {
+      if (tabId === activeTabId) {
+        activeTabInfo = { title: known.title, url: known.url };
+      }
+      sendJson({ type: "tab", ...known });
+      broadcastState();
+    }
+    return;
+  }
+  if (fullAccess && tab && (changeInfo.url || changeInfo.status === "complete") && isAttachableUrl(tab.url || "")) {
+    const mySeq = connectSeq;
+    void attachSingleTab(tab, mySeq).then((entry) => {
+      if (entry && mySeq === connectSeq && isAuthed && activeSocket) {
+        sendJson({ type: "tab", ...entry });
+        updateSharingBadge();
+        broadcastState();
+      }
+    });
+  }
+});
+
+function reportDownloadItem(item) {
+  if (!isAuthed || !activeSocket || !item) {
+    return;
+  }
+  sendJson({
+    type: "download",
+    download: {
+      id: item.id,
+      filename: item.filename || "",
+      state: item.state || "in_progress",
+      mime: item.mime || "",
+      totalBytes: typeof item.totalBytes === "number" ? item.totalBytes : 0,
+      updatedAt: Date.now(),
+    },
+  });
+}
+
+chrome.downloads?.onCreated?.addListener((item) => {
+  reportDownloadItem(item);
+});
+
+chrome.downloads?.onChanged?.addListener((delta) => {
+  if (!isAuthed || !activeSocket || !delta || delta.id === undefined) {
+    return;
+  }
+  if (!delta.state && !delta.filename) {
+    return;
+  }
+  chrome.downloads.search?.({ id: delta.id }, (results) => {
+    const item = Array.isArray(results) ? results[0] : null;
+    if (item) {
+      reportDownloadItem(item);
+    }
+  });
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEPALIVE_ALARM && activeSocket) {
+    lastPingSentAt = Date.now();
     sendJson({ type: "ping" });
+    return;
+  }
+  if (alarm.name === RECONNECT_ALARM) {
+    void attemptReconnect();
     return;
   }
   if (alarm.name === UPDATE_ALARM) {
@@ -1119,11 +1866,22 @@ chrome.storage.onChanged.addListener((changes, area) => {
     return;
   }
   if (changes.token || changes.room || changes.directRelayUrl) {
-    if (activeSocket || debuggerAttached || connectingTabId !== null) {
-      void disconnect("credentials_changed");
+    if (activeSocket || debuggerAttached || connectingTabId !== null || nextRetryAt > 0) {
+      void disconnect("credentials_changed", null, { clearWant: true, allowRetry: false });
     }
   }
 });
+
+if (typeof self !== "undefined" && typeof self.addEventListener === "function") {
+  self.addEventListener("online", () => {
+    void ensureHydrated().then(() => {
+      if (wantsConnected && autoReconnect && !isBusySharing()) {
+        clearReconnectSchedule({ resetAttempt: true });
+        void attemptReconnect();
+      }
+    });
+  });
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender?.id && sender.id !== chrome.runtime.id) {
@@ -1140,12 +1898,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     if (message.type === "start_sharing") {
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-      const tab = tabs && tabs[0];
+      const tab = (tabs && tabs[0]) || (fullAccess ? { id: 0, title: "", url: "about:blank" } : null);
       if (!tab || tab.id === undefined) {
         return { ok: false, error: "Open a web tab first." };
       }
       if (activeTabId !== null || connectingTabId !== null || activeSocket !== null) {
-        const reloaded = await disconnect("switching_tab");
+        const reloaded = await disconnect("switching_tab", null, { clearWant: false, allowRetry: false });
         if (reloaded) {
           return { ok: true, reloading: true, popupStatus: await getPopupStatus() };
         }
@@ -1153,9 +1911,84 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await connectTab(tab);
       return { ok: true, popupStatus: await getPopupStatus() };
     }
-    if (message.type === "stop_sharing") {
-      await disconnect("user_toggle");
+    if (message.type === "retry_now") {
+      clearReconnectSchedule({ resetAttempt: true });
+      await attemptReconnect();
       return { ok: true, popupStatus: await getPopupStatus() };
+    }
+    if (message.type === "stop_sharing") {
+      await disconnect("user_toggle", null, { clearWant: true, allowRetry: false });
+      return { ok: true, popupStatus: await getPopupStatus() };
+    }
+    if (message.type === "set_full_access") {
+      const nextFullAccess = Boolean(message.enabled);
+      fullAccess = nextFullAccess;
+      await persistConnectionPrefs();
+      refreshIdleBadge();
+      if (isAuthed && activeSocket) {
+        const mySeq = connectSeq;
+        if (nextFullAccess) {
+          const allTabs = await chrome.tabs.query({}).catch(() => []);
+          for (const candidate of allTabs) {
+            await attachSingleTab(candidate, mySeq);
+            if (mySeq !== connectSeq) {
+              break;
+            }
+          }
+          syncActiveTabSummary();
+          sendBrowserInfo();
+          sendJson({ type: "tabs", tabs: serializeTabs() });
+        } else {
+          const keepId = activeTabId;
+          for (const tid of Array.from(attachedTabs.keys())) {
+            if (tid !== keepId) {
+              const info = attachedTabs.get(tid);
+              attachedTabs.delete(tid);
+              await detachDebuggerSafe(tid);
+              sendJson({ type: "tab_removed", tabId: tid, targetId: info?.targetId || `tab-${tid}`, reason: "single_tab_mode" });
+            }
+          }
+          syncActiveTabSummary();
+          sendBrowserInfo();
+          if (activeTabId !== null) {
+            sendJson({
+              type: "tab",
+              tabId: activeTabId,
+              targetId: activeTargetId,
+              title: activeTabInfo.title,
+              url: activeTabInfo.url,
+            });
+          }
+        }
+        updateSharingBadge();
+      }
+      broadcastState();
+      return { ok: true, fullAccess, popupStatus: await getPopupStatus() };
+    }
+    if (message.type === "set_auto_reconnect") {
+      autoReconnect = Boolean(message.enabled);
+      if (!autoReconnect) {
+        clearReconnectSchedule({ resetAttempt: true });
+      }
+      await persistConnectionPrefs();
+      broadcastState();
+      return { ok: true, autoReconnect, popupStatus: await getPopupStatus() };
+    }
+    if (message.type === "set_identity") {
+      const nextName = Identity.sanitizeDeviceName(message.deviceName);
+      identity = {
+        ...identity,
+        deviceName: nextName || Identity.DEFAULT_DEVICE_NAME,
+      };
+      await persistIdentity();
+      if (isAuthed && activeSocket) {
+        sendIdentity();
+      }
+      broadcastState();
+      return { ok: true, identity: { ...identity }, popupStatus: await getPopupStatus() };
+    }
+    if (message.type === "get_identity") {
+      return { ok: true, identity: { ...identity } };
     }
     if (message.type === "open_options") {
       await chrome.runtime.openOptionsPage();
@@ -1241,11 +2074,19 @@ chrome.runtime.onStartup.addListener(() => {
     if (maybePerformDeferredReload()) {
       return undefined;
     }
+    if (wantsConnected && autoReconnect) {
+      void attemptReconnect();
+    }
     return checkForUpdates({ triggerAuto: true });
   });
 });
 
 ensureUpdateAlarm();
 void ensureHydrated().then(() => {
-  maybePerformDeferredReload();
+  if (maybePerformDeferredReload()) {
+    return;
+  }
+  if (wantsConnected && autoReconnect && !isBusySharing() && nextRetryAt > 0) {
+    scheduleReconnect(lastError || "Waiting for runner.");
+  }
 });

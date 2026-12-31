@@ -1,4 +1,5 @@
 const Updater = globalThis.MyBrowserUpdater;
+const Identity = globalThis.MyBrowserIdentity;
 const HAS_EXTENSION_RUNTIME =
   typeof chrome !== "undefined" &&
   Boolean(chrome?.runtime?.sendMessage) &&
@@ -14,8 +15,19 @@ const MIN_TOKEN_LENGTH = 16;
 const pageSubtitle = document.getElementById("pageSubtitle");
 const unpairedCard = document.getElementById("unpairedCard");
 const pairedCard = document.getElementById("pairedCard");
+const identityDisplayRow = document.getElementById("identityDisplayRow");
+const identityEditRow = document.getElementById("identityEditRow");
+const identityNameInput = document.getElementById("identityNameInput");
+const editNameBtn = document.getElementById("editNameBtn");
+const saveNameBtn = document.getElementById("saveNameBtn");
+const identityPlatform = document.getElementById("identityPlatform");
+const pairedRoom = document.getElementById("pairedRoom");
+const copyDeviceIdBtn = document.getElementById("copyDeviceIdBtn");
+const identityDeviceId = document.getElementById("identityDeviceId");
 const pairedTitle = document.getElementById("pairedTitle");
 const pairedMeta = document.getElementById("pairedMeta");
+const fullAccessToggle = document.getElementById("fullAccessToggle");
+const autoReconnectToggle = document.getElementById("autoReconnectToggle");
 const toggleRePairBtn = document.getElementById("toggleRePairBtn");
 const rePairRow = document.getElementById("rePairRow");
 const rePairCodeInput = document.getElementById("rePairCode");
@@ -44,6 +56,7 @@ const copySetupBtn = document.getElementById("copySetupBtn");
 const updateStatusEl = document.getElementById("updateStatus");
 
 let autoUpdateEnabled = true;
+let currentIdentity = Identity.normalizeIdentity({}, navigator.userAgent);
 
 function setStatus(text, kind = "") {
   statusEl.textContent = text;
@@ -175,7 +188,7 @@ function renderUpdateState(rawInfo) {
     updateBanner.className = "update-banner mint";
     updateBannerTitle.textContent = `Updated to v${targetVersion}`;
     updateBannerSub.textContent =
-      "The update kept your pairing token and settings.";
+      "The update kept your pairing token, browser identity, and settings.";
     dismissUpdatedBtn.hidden = false;
     return;
   }
@@ -277,8 +290,22 @@ function renderPairedState(stored) {
   const target = stored.directRelayUrl
     ? `Direct relay: ${stored.directRelayUrl}`
     : "Auto-discovery";
-  pairedTitle.textContent = `Room "${room}"`;
+  currentIdentity = Identity.normalizeIdentity(
+    {
+      deviceId: stored.deviceId || currentIdentity.deviceId,
+      deviceName: stored.deviceName || currentIdentity.deviceName,
+      platform: stored.platform || currentIdentity.platform,
+      browserVersion: stored.browserVersion || currentIdentity.browserVersion,
+    },
+    navigator.userAgent,
+  );
+  pairedTitle.textContent = currentIdentity.deviceName;
+  identityPlatform.textContent = currentIdentity.platform;
+  pairedRoom.textContent = `Room "${room}"`;
+  identityDeviceId.textContent = currentIdentity.deviceId;
   pairedMeta.textContent = target;
+  identityDisplayRow.hidden = false;
+  identityEditRow.hidden = true;
   unpairedCard.hidden = true;
   pairedCard.hidden = false;
   pageSubtitle.textContent = "This browser is paired and ready to share tabs.";
@@ -326,11 +353,25 @@ async function loadSettings() {
     "directRelayUrl",
     "token",
     "room",
+    "deviceId",
+    "deviceName",
+    "platform",
+    "browserVersion",
+    "fullAccess",
+    "autoReconnect",
   ]);
   const discoveryUrl = stored.discoveryUrl || DEFAULT_DISCOVERY_URL;
   discoveryInput.value = discoveryUrl;
   pairTargetInput.value = stored.directRelayUrl || discoveryUrl;
   tokenInput.value = stored.token || "";
+  fullAccessToggle.setAttribute(
+    "aria-checked",
+    stored.fullAccess !== false ? "true" : "false",
+  );
+  autoReconnectToggle.setAttribute(
+    "aria-checked",
+    stored.autoReconnect !== false ? "true" : "false",
+  );
   renderPairedState(stored);
 }
 
@@ -642,6 +683,109 @@ copySetupBtn.addEventListener("click", async () => {
     }, 1500);
   } catch {
     setUpdateStatus(`Copy failed. Run manually: ${cmd}`, "err");
+  }
+});
+
+editNameBtn.addEventListener("click", () => {
+  identityNameInput.value = currentIdentity.deviceName || Identity.DEFAULT_DEVICE_NAME;
+  identityDisplayRow.hidden = true;
+  identityEditRow.hidden = false;
+  identityNameInput.focus();
+  identityNameInput.select();
+});
+
+async function saveIdentityName() {
+  const nextName = Identity.sanitizeDeviceName(identityNameInput.value) || Identity.DEFAULT_DEVICE_NAME;
+  currentIdentity = { ...currentIdentity, deviceName: nextName };
+  pairedTitle.textContent = nextName;
+  identityEditRow.hidden = true;
+  identityDisplayRow.hidden = false;
+  if (!HAS_EXTENSION_RUNTIME) {
+    setStatus("Saved the browser name.", "ok");
+    return;
+  }
+  try {
+    const res = await sendRuntimeMessage({ type: "set_identity", deviceName: nextName });
+    if (res.ok && res.identity) {
+      currentIdentity = Identity.normalizeIdentity(res.identity, navigator.userAgent);
+      pairedTitle.textContent = currentIdentity.deviceName;
+    }
+    setStatus("Saved the browser name.", "ok");
+  } catch (err) {
+    setStatus(err instanceof Error ? err.message : String(err), "err");
+  }
+}
+
+saveNameBtn.addEventListener("click", () => {
+  void saveIdentityName();
+});
+
+identityNameInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    void saveIdentityName();
+  } else if (event.key === "Escape") {
+    identityEditRow.hidden = true;
+    identityDisplayRow.hidden = false;
+  }
+});
+
+copyDeviceIdBtn.addEventListener("click", async () => {
+  const id = currentIdentity.deviceId;
+  if (!id) {
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(id);
+    identityDeviceId.textContent = "Copied";
+    setTimeout(() => {
+      identityDeviceId.textContent = currentIdentity.deviceId;
+    }, 1200);
+  } catch {
+    setStatus(`Device ID: ${id}`, "err");
+  }
+});
+
+fullAccessToggle.addEventListener("click", async () => {
+  const enabled = fullAccessToggle.getAttribute("aria-checked") !== "true";
+  fullAccessToggle.setAttribute("aria-checked", enabled ? "true" : "false");
+  if (!HAS_EXTENSION_RUNTIME) {
+    setStatus("Open this page inside Chrome to save this setting.");
+    return;
+  }
+  try {
+    const res = await sendRuntimeMessage({ type: "set_full_access", enabled });
+    if (!res.ok) {
+      throw new Error(res.error || "Could not save full browser access.");
+    }
+    setStatus(
+      enabled ? "Full browser access enabled." : "Single-tab mode enabled.",
+      "ok",
+    );
+  } catch (err) {
+    fullAccessToggle.setAttribute("aria-checked", enabled ? "false" : "true");
+    setStatus(err instanceof Error ? err.message : String(err), "err");
+  }
+});
+
+autoReconnectToggle.addEventListener("click", async () => {
+  const enabled = autoReconnectToggle.getAttribute("aria-checked") !== "true";
+  autoReconnectToggle.setAttribute("aria-checked", enabled ? "true" : "false");
+  if (!HAS_EXTENSION_RUNTIME) {
+    setStatus("Open this page inside Chrome to save this setting.");
+    return;
+  }
+  try {
+    const res = await sendRuntimeMessage({ type: "set_auto_reconnect", enabled });
+    if (!res.ok) {
+      throw new Error(res.error || "Could not save auto-reconnect.");
+    }
+    setStatus(
+      enabled ? "Auto-reconnect enabled." : "Auto-reconnect disabled.",
+      "ok",
+    );
+  } catch (err) {
+    autoReconnectToggle.setAttribute("aria-checked", enabled ? "false" : "true");
+    setStatus(err instanceof Error ? err.message : String(err), "err");
   }
 });
 
