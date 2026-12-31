@@ -27,3 +27,37 @@ jobs:
           python3 -m py_compile updater/my_browser_updater.py
           bash -n scripts/start-relay.sh
           bash -n scripts/install-extension.sh
+
+  windows-ps51:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check PowerShell 5.1 syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "PowerShell version: $($PSVersionTable.PSVersion)"
+          foreach ($file in @("updater/my-browser-updater.ps1", "scripts/install-extension.ps1")) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              throw "Parse error in ${file}: $($errors[0].Message)"
+            }
+          }
+      - name: Run updater tests in Windows PowerShell 5.1
+        shell: powershell
+        env:
+          MY_BROWSER_PS_BIN: powershell.exe
+        run: node --test --test-name-pattern="pwsh" updater/updater.test.mjs
+      - name: Run updater tests in PowerShell 7
+        shell: pwsh
+        env:
+          MY_BROWSER_PS_BIN: pwsh
+        run: node --test --test-name-pattern="pwsh" updater/updater.test.mjs

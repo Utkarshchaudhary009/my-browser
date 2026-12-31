@@ -17,7 +17,24 @@ import { buildCanonicalPayload } from "../scripts/sign-update.mjs";
 
 const UPDATER_PY = resolve("updater/my_browser_updater.py");
 const UPDATER_PS1 = resolve("updater/my-browser-updater.ps1");
-const HAS_PWSH = spawnSync("pwsh", ["--version"], { stdio: "ignore" }).status === 0;
+const PYTHON_BIN =
+  spawnSync("python3", ["--version"], { stdio: "ignore" }).status === 0
+    ? "python3"
+    : spawnSync("python", ["--version"], { stdio: "ignore" }).status === 0
+      ? "python"
+      : "";
+const PS_BIN =
+  process.env.MY_BROWSER_PS_BIN ||
+  (spawnSync("pwsh", ["--version"], { stdio: "ignore" }).status === 0
+    ? "pwsh"
+    : "");
+const HAS_PWSH =
+  Boolean(PS_BIN) &&
+  spawnSync(
+    PS_BIN,
+    ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.Major"],
+    { stdio: "ignore" },
+  ).status === 0;
 const EXT_MANIFEST = JSON.parse(readFileSync("extension/manifest.json", "utf8"));
 const PINNED_KEY = EXT_MANIFEST.key;
 
@@ -40,13 +57,13 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
   for (const [name, content] of Object.entries(files)) {
     args.push(name, content);
   }
-  execFileSync("python3", args);
+  execFileSync(PYTHON_BIN || "python3", args);
   return readFileSync(outZipPath);
 }
 
 function sendNative(message, env) {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn("python3", [UPDATER_PY], {
+    const child = spawn(PYTHON_BIN || "python3", [UPDATER_PY], {
       env: { ...process.env, ...env },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -78,7 +95,12 @@ function sendNative(message, env) {
 
 function sendNativePwsh(scriptPath, message, env) {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn("pwsh", ["-NoProfile", "-File", scriptPath], {
+    const args = ["-NoProfile", "-NonInteractive"];
+    if (process.platform === "win32") {
+      args.push("-ExecutionPolicy", "Bypass");
+    }
+    args.push("-File", scriptPath);
+    const child = spawn(PS_BIN, args, {
       env: { ...process.env, ...env },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -535,7 +557,7 @@ Write-Output "OK"
 `;
 
     const out = await new Promise((resolvePromise, reject) => {
-      const child = spawn("pwsh", ["-NoProfile", "-Command", ps], {
+      const child = spawn(PS_BIN, ["-NoProfile", "-Command", ps], {
         env: {
           ...process.env,
           TEST_UPDATER_PS1: UPDATER_PS1,
