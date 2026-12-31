@@ -65,7 +65,8 @@ jobs:
             --version "$VERSION" \
             --zip dist/my-browser-extension.zip \
             --url "https://github.com/Utkarshchaudhary009/my-browser/releases/download/${TAG}/my-browser-extension.zip" \
-            --out dist/update.json
+            --out dist/update.json \
+            --require-signature
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

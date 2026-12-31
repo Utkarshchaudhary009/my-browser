@@ -128,11 +128,11 @@ After loading the unpacked folder once in `chrome://extensions`:
 - Trigger a manual check/install anytime with **Update now** in **Options**.
 - Verifies release signatures and SHA-256 checksums before atomically swapping files.
 
-### One-time signing key setup (maintainers)
+### Signing key setup (maintainers)
 
-The updater fails closed until a public key is pinned:
+The updater pins a repository RSA-2048 public key and refuses unsigned updates (`--require-signature` is enforced in [`.github/workflows/release.yml`](.github/workflows/release.yml)). To rotate keys:
 
-1. Generate an RSA-2048 signing keypair:
+1. Generate a new RSA-2048 signing keypair:
    ```bash
    node scripts/generate-update-keys.mjs
    ```
@@ -146,4 +146,4 @@ node --test relay/browser-relay.test.mjs
 node --test updater/updater.test.mjs
 ```
 
-Pushing a `v*` tag (e.g. `v0.3.0`) runs [`.github/workflows/release.yml`](.github/workflows/release.yml), verifies tests/syntax, packages `my-browser-extension.zip`, generates `update.json` (signed with `UPDATE_SIGNING_KEY` when configured), and attaches both to the GitHub Release so the download link and auto-updater always serve the latest build.
+Pushing a `v*` tag (e.g. `v0.3.0`) runs [`.github/workflows/release.yml`](.github/workflows/release.yml), verifies tests/syntax, packages `my-browser-extension.zip`, generates `update.json` (signed with `UPDATE_SIGNING_KEY`), and attaches both to the GitHub Release so the download link and auto-updater always serve the latest build.

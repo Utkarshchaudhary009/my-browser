@@ -17,6 +17,7 @@ import { buildCanonicalPayload } from "../scripts/sign-update.mjs";
 
 const UPDATER_PY = resolve("updater/my_browser_updater.py");
 const UPDATER_PS1 = resolve("updater/my-browser-updater.ps1");
+const INSTALL_SH = resolve("scripts/install-extension.sh");
 const PYTHON_BIN =
   spawnSync("python3", ["--version"], { stdio: "ignore" }).status === 0
     ? "python3"
@@ -583,6 +584,102 @@ Write-Output "OK"
     assert.equal(chunkedAbortedEarly, true);
   });
 
+  it("pins matching non-empty RSA SPKI keys and avoids em-dashes in both updaters", () => {
+    const pySource = readFileSync(UPDATER_PY, "utf8");
+    const ps1Source = readFileSync(UPDATER_PS1, "utf8");
+
+    const pyMatch = pySource.match(/PINNED_UPDATE_PUBLIC_KEY_B64 = \(([\s\S]*?)\)/);
+    assert.ok(pyMatch, "Python PINNED_UPDATE_PUBLIC_KEY_B64 block missing");
+    const pyKey = [...pyMatch[1].matchAll(/"([^"]*)"/g)].map((m) => m[1]).join("");
+
+    const psMatch = ps1Source.match(/\$PinnedPublicKeyB64 = "([^"]*)"/);
+    assert.ok(psMatch, "PowerShell $PinnedPublicKeyB64 missing");
+    const psKey = psMatch[1];
+
+    assert.ok(pyKey.length > 100, "Python pinned public key is empty");
+    assert.equal(pyKey, psKey, "Python and PowerShell pinned public keys must match");
+    assert.ok(!pySource.includes("\u2014"), "Python updater contains em-dash");
+    assert.ok(!ps1Source.includes("\u2014"), "PowerShell updater contains em-dash");
+  });
+
+  it("checks signing key before fetching on update and falls back cleanly on 404 check", async () => {
+    const installDir = installCurrent("fallback-404", "0.3.0");
+    routes.delete("/update.json");
+    routes.set("/releases/latest", {
+      contentType: "application/json",
+      body: JSON.stringify({
+        tag_name: "v0.3.1",
+        body: "Fallback check notes\nsecond line",
+      }),
+    });
+
+    const noKey404 = await sendNative(
+      { action: "update" },
+      makeEnv(installDir, {
+        MY_BROWSER_UPDATER_PUBLIC_KEY_B64: "",
+        MY_BROWSER_UPDATER_MANIFEST_URL: `${baseUrl}/missing-update.json`,
+      }),
+    );
+    assert.equal(noKey404.ok, false);
+    assert.equal(noKey404.reason, "signing_key_not_configured");
+
+    const fallbackCheck = await sendNative(
+      { action: "check" },
+      makeEnv(installDir, {
+        MY_BROWSER_UPDATER_MANIFEST_URL: `${baseUrl}/missing-update.json`,
+        MY_BROWSER_UPDATER_FALLBACK_API_URL: `${baseUrl}/releases/latest`,
+      }),
+    );
+    assert.equal(fallbackCheck.ok, true);
+    assert.equal(fallbackCheck.latestVersion, "0.3.1");
+    assert.equal(fallbackCheck.updateAvailable, true);
+    assert.equal(fallbackCheck.signed, false);
+    assert.equal(fallbackCheck.sigReason, "update_manifest_missing");
+    assert.equal(fallbackCheck.notes, "Fallback check notes second line");
+  });
+
+  it("rejects zips without matching key or valid version in install-extension.sh", { skip: process.platform === "win32" }, () => {
+    const fakeHome = join(tmp, "install-sh-home");
+    mkdirSync(fakeHome, { recursive: true });
+    const runInstall = (zipPath) =>
+      spawnSync("bash", [INSTALL_SH], {
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          MY_BROWSER_LOCAL_SOURCE: resolve("."),
+          MY_BROWSER_LOCAL_ZIP: zipPath,
+        },
+        encoding: "utf8",
+      });
+
+    const noKeyPath = join(tmp, "install-nokey.zip");
+    buildZipWithFiles(noKeyPath, {
+      "my-browser-extension/manifest.json": JSON.stringify({ manifest_version: 3, name: "My Browser", version: "0.2.2" }),
+    });
+    const rNoKey = runInstall(noKeyPath);
+    assert.notEqual(rNoKey.status, 0);
+    assert.match(rNoKey.stderr, /public key mismatch/);
+
+    const badVerPath = join(tmp, "install-badver.zip");
+    buildZipWithFiles(badVerPath, {
+      "my-browser-extension/manifest.json": JSON.stringify({ manifest_version: 3, name: "My Browser", version: "invalid", key: PINNED_KEY }),
+    });
+    const rBadVer = runInstall(badVerPath);
+    assert.notEqual(rBadVer.status, 0);
+    assert.match(rBadVer.stderr, /invalid version/);
+
+    const validPath = join(tmp, "install-valid.zip");
+    buildZipWithFiles(validPath, {
+      "my-browser-extension/manifest.json": JSON.stringify({ manifest_version: 3, name: "My Browser", version: "0.3.0", key: PINNED_KEY }),
+    });
+    const rOk = runInstall(validPath);
+    assert.equal(rOk.status, 0, rOk.stderr);
+    assert.equal(
+      JSON.parse(readFileSync(join(fakeHome, ".my-browser/extension/manifest.json"), "utf8")).version,
+      "0.3.0",
+    );
+  });
+
   it("handles check and atomic update over stdio in pwsh", { skip: !HAS_PWSH }, async () => {
     const localAppData = join(tmp, "pwsh-appdata");
     const installDir = join(localAppData, "MyBrowser", "extension");
@@ -605,11 +702,17 @@ Write-Output "OK"
     publishSigned({ version: "0.5.2", zipBytes });
 
     let ps1Source = readFileSync(UPDATER_PS1, "utf8");
+    const keyRegex = /\$PinnedPublicKeyB64 = "[^"]*"/;
+    assert.match(ps1Source, keyRegex, "expected $PinnedPublicKeyB64 assignment in ps1");
+    ps1Source = ps1Source.replace(keyRegex, `$PinnedPublicKeyB64 = "${publicKeyB64}"`);
     const replacements = [
-      ['$PinnedPublicKeyB64 = ""', `$PinnedPublicKeyB64 = "${publicKeyB64}"`],
       [
         '$ManifestUrl = "https://github.com/Utkarshchaudhary009/my-browser/releases/latest/download/update.json"',
         `$ManifestUrl = "${baseUrl}/update.json"`,
+      ],
+      [
+        '$LatestReleaseApiUrl = "https://api.github.com/repos/Utkarshchaudhary009/my-browser/releases/latest"',
+        `$LatestReleaseApiUrl = "${baseUrl}/releases/latest"`,
       ],
       [
         '$AllowedPrefix = "https://github.com/Utkarshchaudhary009/my-browser/releases/download/"',
@@ -618,6 +721,10 @@ Write-Output "OK"
       [
         '$AllowedHosts = @("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")',
         '$AllowedHosts = @("127.0.0.1")',
+      ],
+      [
+        '$AllowedApiHosts = @("api.github.com")',
+        '$AllowedApiHosts = @("127.0.0.1")',
       ],
       ['$uri.Scheme -ne "https"', '$uri.Scheme -ne "http"'],
     ];
@@ -647,5 +754,30 @@ Write-Output "OK"
     assert.equal(updatedManifest.version, "0.5.2");
     assert.equal(existsSync(join(installDir, "background.js")), true);
     assert.equal(existsSync(join(installDir, "marker.txt")), false);
+
+    routes.set("/releases/latest", {
+      contentType: "application/json",
+      body: JSON.stringify({ tag_name: "v0.6.0", body: "PS fallback\nline 2" }),
+    });
+    const psFallbackSource = ps1Source.replace(
+      `$ManifestUrl = "${baseUrl}/update.json"`,
+      `$ManifestUrl = "${baseUrl}/missing-update.json"`,
+    );
+    const psFallbackFile = join(tmp, "test-updater-fallback.ps1");
+    writeFileSync(psFallbackFile, psFallbackSource, "utf8");
+    const psFallbackCheck = await sendNativePwsh(psFallbackFile, { action: "check" }, env);
+    assert.equal(psFallbackCheck.ok, true);
+    assert.equal(psFallbackCheck.latestVersion, "0.6.0");
+    assert.equal(psFallbackCheck.updateAvailable, true);
+    assert.equal(psFallbackCheck.signed, false);
+    assert.equal(psFallbackCheck.sigReason, "update_manifest_missing");
+    assert.equal(psFallbackCheck.notes, "PS fallback line 2");
+
+    const psNoKeySource = psFallbackSource.replace(keyRegex, '$PinnedPublicKeyB64 = ""');
+    const psNoKeyFile = join(tmp, "test-updater-nokey.ps1");
+    writeFileSync(psNoKeyFile, psNoKeySource, "utf8");
+    const psNoKey = await sendNativePwsh(psNoKeyFile, { action: "update" }, env);
+    assert.equal(psNoKey.ok, false);
+    assert.equal(psNoKey.reason, "signing_key_not_configured");
   });
 });

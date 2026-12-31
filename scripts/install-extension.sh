@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO="Utkarshchaudhary009/my-browser"
 EXTENSION_ID="hhfphjmljopljljpiinpehjjleiciafh"
+PINNED_EXTENSION_KEY="MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2Sj1UVNhAICkjFUNLOv/qkPlGTo0bZnXyAQKjnFjJ2N/XeOmX5woXEa5u9DpENtgfCsQwm7IrLjg1/dMMvDSYgU96aeXI7pvC3wVyyiAepZwd6/sudLvhy7db2e8/eUkNp+4sXyzcrMn882EmE6qDbHvJqyo0kEkrVibhj/MqHFesufmtNcXACaNKU0VvftBegL1sGeNPb3ByfChyWC5873GJlOpuFrMhKksf2VMXILj+KjgRUTj0F+K1JOk91t4G3OqhgxqcbrYKf5auMDFSvA7T3HOidq5fj6Q+zqSaHZmGHkN4x/IOM/Hy6N2NEcn1YJJrvMvKrR7STLJJceIAwIDAQAB"
 HOST_NAME="com.mybrowser.updater"
 BASE_DIR="${HOME}/.my-browser"
 EXT_DIR="${BASE_DIR}/extension"
@@ -74,11 +75,11 @@ with open(out_path, "wb") as dst:
 ' "${tmp_dir}/ext.zip" "${MAX_ZIP_BYTES}"
 fi
 
-python3 - "${tmp_dir}/ext.zip" "${tmp_dir}/stage" <<'PY'
-import os, stat, sys, zipfile
+python3 - "${tmp_dir}/ext.zip" "${tmp_dir}/stage" "${PINNED_EXTENSION_KEY}" <<'PY'
+import json, os, re, stat, sys, zipfile
 MAX_ZIP_BYTES = 25 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 25 * 1024 * 1024
-zip_path, dest = sys.argv[1], sys.argv[2]
+zip_path, dest, pinned_key = sys.argv[1], sys.argv[2], sys.argv[3]
 if os.path.getsize(zip_path) > MAX_ZIP_BYTES:
   raise SystemExit("ZIP exceeds size limit")
 os.makedirs(dest, exist_ok=True)
@@ -111,6 +112,15 @@ with zipfile.ZipFile(zip_path, "r") as zf:
           if total_extracted > MAX_EXTRACTED_BYTES:
             raise SystemExit("Extracted archive exceeds size limit")
           dst.write(chunk)
+manifest_path = os.path.join(dest, "manifest.json")
+if not os.path.isfile(manifest_path):
+  raise SystemExit("Extracted extension is missing manifest.json")
+with open(manifest_path, "r", encoding="utf-8") as mf:
+  manifest = json.load(mf)
+if manifest.get("key") != pinned_key:
+  raise SystemExit("Extracted manifest public key mismatch")
+if not re.fullmatch(r"\d+\.\d+\.\d+", str(manifest.get("version", ""))):
+  raise SystemExit("Extracted manifest has invalid version")
 PY
 
 rm -rf "${EXT_DIR}.prev"

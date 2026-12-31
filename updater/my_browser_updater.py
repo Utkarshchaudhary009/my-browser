@@ -26,10 +26,21 @@ PINNED_EXTENSION_KEY = (
     "SvA7T3HOidq5fj6Q+zqSaHZmGHkN4x/IOM/Hy6N2NEcn1YJJrvMvKrR7STLJJceI"
     "AwIDAQAB"
 )
-PINNED_UPDATE_PUBLIC_KEY_B64 = ""
+PINNED_UPDATE_PUBLIC_KEY_B64 = (
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlz9z4SNfSuBaiCONOa+"
+    "kKtoonGKYL4IRAkmHqoDvebT6Dc5MyvHeYb1+kQf3O2G+y1gXULyo9VS2k9sEDT"
+    "SVn1b0N0uyjtpfRCLq7YZNozkMhrVG8Tjy7bgIwj20l/vGDrrwKUPLAroLoGmqU"
+    "w702liF4m08Q1ndxJdM9QxZRQ50WYSWRyhfSLuw+GlKerlEDpyqLi8JMwQ6gzUv"
+    "GuyGosq4CprWveU91Fw8XDvPqiClN+b8eAAVTjamg+O5VXtQn0jCZVmPC5rCOIe"
+    "2Nx2StqH70prS33ZJTSs3nnSVegNs/qc+pBcBQFnngahz/5WBL6fn6UxidlDK5Q"
+    "2kx+uv5wIDAQAB"
+)
 DEFAULT_INSTALL_DIR = os.path.expanduser("~/.my-browser/extension")
 MANIFEST_URL = (
     "https://github.com/Utkarshchaudhary009/my-browser/releases/latest/download/update.json"
+)
+LATEST_RELEASE_API_URL = (
+    "https://api.github.com/repos/Utkarshchaudhary009/my-browser/releases/latest"
 )
 ALLOWED_RELEASE_PREFIX = (
     "https://github.com/Utkarshchaudhary009/my-browser/releases/download/"
@@ -39,7 +50,9 @@ ALLOWED_HOSTS = {
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 }
+ALLOWED_API_HOSTS = {"api.github.com"}
 MAX_MANIFEST_BYTES = 64 * 1024
+MAX_API_BYTES = 512 * 1024
 MAX_ZIP_BYTES = 10 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 25 * 1024 * 1024
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
@@ -55,6 +68,9 @@ def _config():
             "test_mode": True,
             "install_dir": install_dir,
             "manifest_url": os.environ.get("MY_BROWSER_UPDATER_MANIFEST_URL", MANIFEST_URL),
+            "fallback_api_url": os.environ.get(
+                "MY_BROWSER_UPDATER_FALLBACK_API_URL", LATEST_RELEASE_API_URL
+            ),
             "public_key_b64": os.environ.get(
                 "MY_BROWSER_UPDATER_PUBLIC_KEY_B64", PINNED_UPDATE_PUBLIC_KEY_B64
             ),
@@ -64,6 +80,7 @@ def _config():
         "test_mode": False,
         "install_dir": os.path.abspath(DEFAULT_INSTALL_DIR),
         "manifest_url": MANIFEST_URL,
+        "fallback_api_url": LATEST_RELEASE_API_URL,
         "public_key_b64": PINNED_UPDATE_PUBLIC_KEY_B64,
         "allow_any_url": False,
     }
@@ -84,40 +101,54 @@ def _is_newer(current, latest):
     return bool(pc and pl and pl > pc)
 
 
-def _is_allowed_url(url, cfg, require_release_prefix=False):
+def _is_allowed_url(url, cfg, require_release_prefix=False, allowed_hosts=ALLOWED_HOSTS):
     parsed = urllib.parse.urlparse(url)
     if cfg["allow_any_url"] and parsed.scheme in ("http", "https"):
         return parsed.hostname in ("127.0.0.1", "localhost")
     if parsed.scheme != "https" or parsed.username or parsed.password:
         return False
-    if parsed.hostname not in ALLOWED_HOSTS:
+    if parsed.hostname not in allowed_hosts:
         return False
     if require_release_prefix and not url.startswith(ALLOWED_RELEASE_PREFIX):
         return False
     return True
 
 
-def _build_safe_opener(cfg):
+def _build_safe_opener(cfg, allowed_hosts=ALLOWED_HOSTS):
     class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
-            if not _is_allowed_url(newurl, cfg, require_release_prefix=False):
+            if not _is_allowed_url(
+                newurl, cfg, require_release_prefix=False, allowed_hosts=allowed_hosts
+            ):
                 raise ValueError(f"Blocked redirect host: {newurl}")
             return super().redirect_request(req, fp, code, msg, headers, newurl)
 
     return urllib.request.build_opener(SafeRedirectHandler)
 
 
-def _fetch_bytes(url, max_bytes, cfg, require_release_prefix=False):
-    if not _is_allowed_url(url, cfg, require_release_prefix=require_release_prefix):
-        raise ValueError(f"Blocked URL: {url}")
-    opener = _build_safe_opener(cfg)
-    req = urllib.request.Request(
+def _fetch_bytes(
+    url,
+    max_bytes,
+    cfg,
+    require_release_prefix=False,
+    allowed_hosts=ALLOWED_HOSTS,
+    extra_headers=None,
+):
+    if not _is_allowed_url(
         url,
-        headers={
-            "User-Agent": f"my-browser-updater/{HELPER_VERSION}",
-            "Cache-Control": "no-cache",
-        },
-    )
+        cfg,
+        require_release_prefix=require_release_prefix,
+        allowed_hosts=allowed_hosts,
+    ):
+        raise ValueError(f"Blocked URL: {url}")
+    opener = _build_safe_opener(cfg, allowed_hosts=allowed_hosts)
+    headers = {
+        "User-Agent": f"my-browser-updater/{HELPER_VERSION}",
+        "Cache-Control": "no-cache",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
     with opener.open(req, timeout=15) as resp:
         chunks = []
         total = 0
@@ -304,9 +335,43 @@ def handle_status(cfg):
     }
 
 
+def _fetch_github_latest_release(cfg):
+    raw = _fetch_bytes(
+        cfg["fallback_api_url"],
+        MAX_API_BYTES,
+        cfg,
+        allowed_hosts=ALLOWED_API_HOSTS,
+        extra_headers={"Accept": "application/vnd.github+json"},
+    )
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Invalid GitHub release payload")
+    version = str(data.get("tag_name", "")).strip().lstrip("v")
+    if not _parse_semver(version):
+        raise ValueError(f"Invalid version in GitHub release: {version}")
+    notes = str(data.get("body") or "").strip().replace("\r", " ").replace("\n", " ")
+    return {"version": version, "notes": notes[:140]}
+
+
 def handle_check(cfg):
     current_version = _read_current_version(cfg["install_dir"])
-    manifest = _fetch_update_manifest(cfg)
+    try:
+        manifest = _fetch_update_manifest(cfg)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        release = _fetch_github_latest_release(cfg)
+        latest_version = release["version"]
+        return {
+            "ok": True,
+            "helperVersion": HELPER_VERSION,
+            "currentVersion": current_version,
+            "latestVersion": latest_version,
+            "updateAvailable": _is_newer(current_version, latest_version),
+            "notes": release["notes"],
+            "signed": False,
+            "sigReason": "update_manifest_missing",
+        }
     signed, sig_reason = _verify_signature(manifest, cfg["public_key_b64"])
     latest_version = manifest["version"]
     return {
@@ -322,6 +387,12 @@ def handle_check(cfg):
 
 
 def handle_update(cfg):
+    if not cfg["public_key_b64"]:
+        return {
+            "ok": False,
+            "reason": "signing_key_not_configured",
+            "error": "Update signing key is not pinned yet in this updater build.",
+        }
     current_version = _read_current_version(cfg["install_dir"])
     manifest = _fetch_update_manifest(cfg)
     signed, sig_reason = _verify_signature(manifest, cfg["public_key_b64"])
@@ -329,11 +400,7 @@ def handle_update(cfg):
         return {
             "ok": False,
             "reason": sig_reason,
-            "error": (
-                "Release signature missing or invalid — refusing to install unsigned code."
-                if sig_reason != "signing_key_not_configured"
-                else "Update signing key is not pinned yet in this updater build."
-            ),
+            "error": "Release signature missing or invalid. Refusing to install unsigned code.",
         }
 
     latest_version = manifest["version"]

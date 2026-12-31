@@ -3,12 +3,15 @@
 $HelperVersion = "1"
 $ExtensionId = "hhfphjmljopljljpiinpehjjleiciafh"
 $PinnedExtensionKey = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2Sj1UVNhAICkjFUNLOv/qkPlGTo0bZnXyAQKjnFjJ2N/XeOmX5woXEa5u9DpENtgfCsQwm7IrLjg1/dMMvDSYgU96aeXI7pvC3wVyyiAepZwd6/sudLvhy7db2e8/eUkNp+4sXyzcrMn882EmE6qDbHvJqyo0kEkrVibhj/MqHFesufmtNcXACaNKU0VvftBegL1sGeNPb3ByfChyWC5873GJlOpuFrMhKksf2VMXILj+KjgRUTj0F+K1JOk91t4G3OqhgxqcbrYKf5auMDFSvA7T3HOidq5fj6Q+zqSaHZmGHkN4x/IOM/Hy6N2NEcn1YJJrvMvKrR7STLJJceIAwIDAQAB"
-$PinnedPublicKeyB64 = ""
+$PinnedPublicKeyB64 = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlz9z4SNfSuBaiCONOa+kKtoonGKYL4IRAkmHqoDvebT6Dc5MyvHeYb1+kQf3O2G+y1gXULyo9VS2k9sEDTSVn1b0N0uyjtpfRCLq7YZNozkMhrVG8Tjy7bgIwj20l/vGDrrwKUPLAroLoGmqUw702liF4m08Q1ndxJdM9QxZRQ50WYSWRyhfSLuw+GlKerlEDpyqLi8JMwQ6gzUvGuyGosq4CprWveU91Fw8XDvPqiClN+b8eAAVTjamg+O5VXtQn0jCZVmPC5rCOIe2Nx2StqH70prS33ZJTSs3nnSVegNs/qc+pBcBQFnngahz/5WBL6fn6UxidlDK5Q2kx+uv5wIDAQAB"
 $DefaultInstallDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "MyBrowser\extension" } else { "" }
 $ManifestUrl = "https://github.com/Utkarshchaudhary009/my-browser/releases/latest/download/update.json"
+$LatestReleaseApiUrl = "https://api.github.com/repos/Utkarshchaudhary009/my-browser/releases/latest"
 $AllowedPrefix = "https://github.com/Utkarshchaudhary009/my-browser/releases/download/"
 $AllowedHosts = @("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
+$AllowedApiHosts = @("api.github.com")
 $MaxManifestBytes = 65536
+$MaxApiBytes = 524288
 $MaxZipBytes = 10485760
 $MaxExtractedBytes = 25 * 1024 * 1024
 
@@ -73,12 +76,12 @@ function Get-CurrentVersion([string]$installDir) {
   }
 }
 
-function Test-AllowedUrl([string]$url, [bool]$requirePrefix) {
+function Test-AllowedUrl([string]$url, [bool]$requirePrefix, [string[]]$allowedHosts = $AllowedHosts) {
   if (-not $url) { return $false }
   $uri = $null
   if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri)) { return $false }
   if ($uri.Scheme -ne "https" -or $uri.UserInfo) { return $false }
-  if ($AllowedHosts -notcontains $uri.Host) { return $false }
+  if ($allowedHosts -notcontains $uri.Host) { return $false }
   if ($requirePrefix -and -not $url.StartsWith($AllowedPrefix)) { return $false }
   return $true
 }
@@ -158,8 +161,8 @@ function Test-Signature($manifest, [string]$publicKeyB64) {
   }
 }
 
-function Fetch-Bytes([string]$url, [int]$maxBytes, [bool]$requirePrefix) {
-  if (-not (Test-AllowedUrl $url $requirePrefix)) { throw "Blocked URL: $url" }
+function Fetch-Bytes([string]$url, [int]$maxBytes, [bool]$requirePrefix, [string[]]$allowedHosts = $AllowedHosts, [string]$acceptHeader = "") {
+  if (-not (Test-AllowedUrl $url $requirePrefix $allowedHosts)) { throw "Blocked URL: $url" }
   Add-Type -AssemblyName System.Net.Http
   $handler = New-Object System.Net.Http.HttpClientHandler
   $client = $null
@@ -168,6 +171,9 @@ function Fetch-Bytes([string]$url, [int]$maxBytes, [bool]$requirePrefix) {
     $client = New-Object System.Net.Http.HttpClient($handler)
     $client.Timeout = [TimeSpan]::FromSeconds(15)
     $client.DefaultRequestHeaders.UserAgent.ParseAdd("my-browser-updater/$HelperVersion")
+    if ($acceptHeader) {
+      $client.DefaultRequestHeaders.Accept.ParseAdd($acceptHeader)
+    }
     $current = $url
     for ($hop = 0; $hop -lt 5; $hop++) {
       $resp = $client.GetAsync($current, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
@@ -177,7 +183,7 @@ function Fetch-Bytes([string]$url, [int]$maxBytes, [bool]$requirePrefix) {
           if (-not $next) { throw "Redirect missing Location header" }
           if (-not $next.IsAbsoluteUri) { $next = New-Object Uri([Uri]$current, $next) }
           $current = $next.AbsoluteUri
-          if (-not (Test-AllowedUrl $current $false)) { throw "Blocked redirect host: $current" }
+          if (-not (Test-AllowedUrl $current $false $allowedHosts)) { throw "Blocked redirect host: $current" }
           $resp.Dispose()
           $resp = $null
           continue
@@ -224,6 +230,18 @@ function Fetch-Manifest {
   return $json
 }
 
+function Fetch-GitHubLatestRelease {
+  $bytes = Fetch-Bytes $LatestReleaseApiUrl $MaxApiBytes $false $AllowedApiHosts "application/vnd.github+json"
+  $json = [System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+  $ver = ([string]$json.tag_name).Trim().TrimStart('v')
+  if (-not (Parse-Semver $ver)) { throw "Invalid version in GitHub release" }
+  $notes = if ($null -ne $json.body) { ([string]$json.body).Trim().Replace("`r", " ").Replace("`n", " ") } else { "" }
+  return @{
+    version = $ver
+    notes = $notes.Substring(0, [Math]::Min(140, $notes.Length))
+  }
+}
+
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
   $msg = Read-NativeMessage
@@ -251,32 +269,51 @@ try {
       }
     }
     "check" {
-      $manifest = Fetch-Manifest
-      $sigCheck = Test-Signature $manifest $PinnedPublicKeyB64
-      $notes = if ($null -ne $manifest.notes) { [string]$manifest.notes } else { "" }
-      Write-NativeMessage @{
-        ok = $true
-        helperVersion = $HelperVersion
-        currentVersion = $currentVersion
-        latestVersion = [string]$manifest.version
-        updateAvailable = (Is-Newer $currentVersion ([string]$manifest.version))
-        notes = $notes.Substring(0, [Math]::Min(140, $notes.Length))
-        signed = [bool]$sigCheck.ok
-        sigReason = [string]$sigCheck.reason
+      try {
+        $manifest = Fetch-Manifest
+        $sigCheck = Test-Signature $manifest $PinnedPublicKeyB64
+        $notes = if ($null -ne $manifest.notes) { [string]$manifest.notes } else { "" }
+        Write-NativeMessage @{
+          ok = $true
+          helperVersion = $HelperVersion
+          currentVersion = $currentVersion
+          latestVersion = [string]$manifest.version
+          updateAvailable = (Is-Newer $currentVersion ([string]$manifest.version))
+          notes = $notes.Substring(0, [Math]::Min(140, $notes.Length))
+          signed = [bool]$sigCheck.ok
+          sigReason = [string]$sigCheck.reason
+        }
+      } catch {
+        if ($_.Exception.Message -ne "HTTP 404") { throw }
+        $release = Fetch-GitHubLatestRelease
+        Write-NativeMessage @{
+          ok = $true
+          helperVersion = $HelperVersion
+          currentVersion = $currentVersion
+          latestVersion = [string]$release.version
+          updateAvailable = (Is-Newer $currentVersion ([string]$release.version))
+          notes = [string]$release.notes
+          signed = $false
+          sigReason = "update_manifest_missing"
+        }
       }
     }
     "update" {
+      if (-not $PinnedPublicKeyB64) {
+        Write-NativeMessage @{
+          ok = $false
+          reason = "signing_key_not_configured"
+          error = "Update signing key is not pinned yet in this updater build."
+        }
+        exit 0
+      }
       $manifest = Fetch-Manifest
       $sigCheck = Test-Signature $manifest $PinnedPublicKeyB64
       if (-not $sigCheck.ok) {
         Write-NativeMessage @{
           ok = $false
           reason = [string]$sigCheck.reason
-          error = if ($sigCheck.reason -eq "signing_key_not_configured") {
-            "Update signing key is not pinned yet in this updater build."
-          } else {
-            "Release signature missing or invalid — refusing to install unsigned code."
-          }
+          error = "Release signature missing or invalid. Refusing to install unsigned code."
         }
         exit 0
       }
