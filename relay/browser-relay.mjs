@@ -627,7 +627,7 @@ function parseCdpRoute(pathname) {
 
 function stripControlText(value, maxLen) {
   return String(value ?? "")
-    .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\ufe00-\ufe0f]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxLen);
@@ -637,10 +637,8 @@ function sanitizeIdentity(raw) {
   if (!raw || typeof raw !== "object") {
     return null;
   }
-  const deviceId = stripControlText(raw.deviceId, 32);
-  if (deviceId && !DEVICE_ID_RE.test(deviceId)) {
-    return null;
-  }
+  const rawDeviceId = stripControlText(raw.deviceId, 32);
+  const deviceId = rawDeviceId && DEVICE_ID_RE.test(rawDeviceId) ? rawDeviceId : "";
   const deviceName = stripControlText(raw.deviceName, MAX_IDENTITY_NAME_LEN);
   const platform = stripControlText(raw.platform, MAX_IDENTITY_PLATFORM_LEN);
   const browserVersion = stripControlText(raw.browserVersion, MAX_IDENTITY_VERSION_LEN);
@@ -648,7 +646,7 @@ function sanitizeIdentity(raw) {
     return null;
   }
   return {
-    deviceId: deviceId || "",
+    deviceId,
     deviceName: deviceName || "My Browser",
     platform: platform || "Chrome",
     browserVersion,
@@ -1081,14 +1079,18 @@ export async function startRelayServer(options = {}) {
       }
     }
     const room = getRoom(roomId, false);
-    if (room && room.activeExt && room.activeExtPaired) {
-      const stale = room.activeExt;
-      room.activeExt = null;
-      room.activeExtPaired = false;
-      room.activeTokenDigest = null;
-      clearRoomSessionState(room);
-      clearActiveTab(room, "Room token revoked");
-      stale.close(4001, "Token revoked");
+    if (room) {
+      if (room.activeExt && room.activeExtPaired) {
+        const stale = room.activeExt;
+        room.activeExt = null;
+        room.activeExtPaired = false;
+        room.activeTokenDigest = null;
+        clearRoomSessionState(room);
+        clearActiveTab(room, "Room token revoked");
+        stale.close(4001, "Token revoked");
+      } else if (!room.activeExt) {
+        clearRoomSessionState(room);
+      }
     }
     return { ok: true, room: roomId, revoked };
   };
@@ -1207,8 +1209,11 @@ export async function startRelayServer(options = {}) {
           evictedRoom.activeExt = null;
           evictedRoom.activeExtPaired = false;
           evictedRoom.activeTokenDigest = null;
+          clearRoomSessionState(evictedRoom);
           clearActiveTab(evictedRoom, "Token evicted");
           stale.close(4001, "Token revoked");
+        } else if (evictedRoom && !evictedRoom.activeExt) {
+          clearRoomSessionState(evictedRoom);
         }
       }
       pairedTokens.push({
@@ -1277,10 +1282,16 @@ export async function startRelayServer(options = {}) {
         const info = sanitizeBrowserInfo(msg);
         if (info) {
           extRoom.browserInfo = info;
+          if (!info.fullAccess) {
+            extRoom.downloads = [];
+          }
         }
         return;
       }
       if (msg.type === "download") {
+        if (!extRoom.browserInfo?.fullAccess) {
+          return;
+        }
         const item = sanitizeDownload(msg.download ?? msg);
         if (item) {
           const existingIdx = item.id
@@ -1341,7 +1352,11 @@ export async function startRelayServer(options = {}) {
             clearActiveTab(extRoom, "Tab switched");
           }
         }
-        upsertRoomTab(extRoom, { ...msg, targetId }, { makePrimary: true });
+        upsertRoomTab(
+          extRoom,
+          { ...msg, targetId },
+          { makePrimary: !extRoom.browserInfo?.fullAccess || Boolean(msg.active) },
+        );
         return;
       }
       if (msg.type === "tab_removed") {
@@ -1694,7 +1709,6 @@ export async function startRelayServer(options = {}) {
       const targetSession = params.sessionId ?? sessionId;
       if (targetSession && client.childSessions.has(targetSession)) {
         const child = client.childSessions.get(targetSession);
-        client.childSessions.delete(targetSession);
         if (room.activeExt && room.activeExt.isOpen()) {
           const relayId = nextRelayCmdId++;
           const timer = setTimeout(() => {
@@ -1720,15 +1734,18 @@ export async function startRelayServer(options = {}) {
             sessionId,
             targetId: child.targetId,
             timer,
+            mapResult: (res) => {
+              client.childSessions.delete(targetSession);
+              return res;
+            },
           });
           const sent = room.activeExt.sendJson({
             type: "cdp_command",
             id: relayId,
             targetId: child.targetId,
             tabId: child.tabId,
-            childSessionId: targetSession,
             method,
-            params,
+            params: { ...params, sessionId: targetSession },
           });
           if (!sent) {
             clearTimeout(timer);
@@ -1739,6 +1756,7 @@ export async function startRelayServer(options = {}) {
           }
           return;
         }
+        client.childSessions.delete(targetSession);
       }
       if (targetSession && client.sessions.has(targetSession)) {
         const targetId = client.sessions.get(targetSession);

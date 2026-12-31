@@ -298,6 +298,10 @@ function renderPopup(next) {
     ? nextIdentity.deviceName || Identity.DEFAULT_DEVICE_NAME
     : "My Browser";
   brandBtn.disabled = !isPaired;
+  if (!isPaired && !brandInput.hidden) {
+    brandInput.hidden = true;
+    brandBtn.hidden = false;
+  }
   setSvgVisible(brandPencil, isPaired);
   brandBtn.title = isPaired ? "Rename this browser" : "My Browser";
 
@@ -484,7 +488,7 @@ async function commitInlineRename(save) {
   const nextName = Identity.sanitizeDeviceName(brandInput.value) || Identity.DEFAULT_DEVICE_NAME;
   brandInput.hidden = true;
   brandBtn.hidden = false;
-  if (!save || nextName === currentState.identity?.deviceName) {
+  if (!currentState.paired || !save || nextName === currentState.identity?.deviceName) {
     return;
   }
   if (!HAS_EXTENSION_RUNTIME) {

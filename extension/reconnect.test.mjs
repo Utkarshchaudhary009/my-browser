@@ -141,7 +141,11 @@ function createLifecycleHarness({ initialStorage = {}, tabs = [] } = {}) {
     AbortSignal,
     URL,
     navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0.0.0" },
-    setTimeout: (fn) => setTimeout(fn, 60000),
+    setTimeout: (fn) => {
+      const t = setTimeout(fn, 60000);
+      t.unref?.();
+      return t;
+    },
     clearTimeout,
     setInterval: () => 1,
     clearInterval: () => {},
@@ -333,5 +337,55 @@ describe("background auto-reconnect, identity, and full-access lifecycle", () =>
     const afterCancel = await h.sendMessage({ type: "get_popup_status" });
     assert.equal(afterCancel.state, "idle");
     assert.equal(afterCancel.wantsConnected, false);
+  });
+
+  it("blocks Web Store create_target URLs and rejects target control when fullAccess is off", async () => {
+    const h = createLifecycleHarness({
+      initialStorage: {
+        token: "0123456789abcdef0123456789abcdef",
+        fullAccess: true,
+        autoReconnect: true,
+      },
+      tabs: [{ id: 10, title: "Home", url: "https://example.com", active: true }],
+    });
+
+    await h.sendMessage({ type: "start_sharing" });
+    const sock = h.FakeSocket.last;
+    sock.emit("open");
+    sock.emit("message", { data: JSON.stringify({ type: "auth_ok", room: "default" }) });
+    await new Promise((r) => setImmediate(r));
+
+    h.sentFrames.length = 0;
+    sock.emit("message", {
+      data: JSON.stringify({ type: "create_target", id: 10, url: "https://chromewebstore.google.com/detail/abc" }),
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.sentFrames.find((f) => f.id === 10).error.code, -32000);
+    assert.equal(h.createdTabs.length, 0);
+
+    await h.sendMessage({ type: "set_full_access", enabled: false });
+    h.sentFrames.length = 0;
+    sock.emit("message", {
+      data: JSON.stringify({ type: "create_target", id: 11, url: "https://example.org" }),
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.match(h.sentFrames.find((f) => f.id === 11).error.message, /Single-tab relay mode/i);
+  });
+
+  it("resumes reconnect when auto-reconnect is re-enabled with wantsConnected", async () => {
+    const h = createLifecycleHarness({
+      initialStorage: {
+        token: "0123456789abcdef0123456789abcdef",
+        fullAccess: true,
+        autoReconnect: false,
+        wantsConnected: true,
+      },
+      tabs: [{ id: 10, title: "Home", url: "https://example.com", active: true }],
+    });
+
+    await h.sendMessage({ type: "set_auto_reconnect", enabled: true });
+    const status = await h.sendMessage({ type: "get_popup_status" });
+    assert.equal(status.state, "retrying");
+    assert.equal(status.reconnectAttempt, 1);
   });
 });

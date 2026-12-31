@@ -13,9 +13,9 @@ describe("extension identity helpers", () => {
     assert.notEqual(id1, id2);
   });
 
-  it("sanitizes device names by stripping control and bidi chars", () => {
+  it("sanitizes device names by stripping control, zero-width, and bidi chars", () => {
     assert.equal(
-      Identity.sanitizeDeviceName("  Utkarsh's\u0000\u202e  Chrome \n "),
+      Identity.sanitizeDeviceName("  Utkarsh's\u0000\u200b\u202e\ufeff  Chrome \n "),
       "Utkarsh's Chrome",
     );
     assert.equal(

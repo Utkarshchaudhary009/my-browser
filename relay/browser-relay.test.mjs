@@ -1015,6 +1015,38 @@ describe("identity, full browser access, multi-tab & child sessions", () => {
     ext.sendJson({ type: "cdp_result", id: childCmd.id, result: { root: {} } });
     assert.equal((await cdp.nextJson()).sessionId, "oopif-1");
 
+    cdp.sendJson({ id: 41, method: "Target.detachFromTarget", params: { sessionId: "oopif-1" } });
+    const detachCmd = await ext.nextJson();
+    assert.equal(detachCmd.tabId, 2);
+    assert.equal(detachCmd.childSessionId, undefined);
+    assert.equal(detachCmd.params.sessionId, "oopif-1");
+    ext.sendJson({ type: "cdp_result", id: detachCmd.id, error: { code: -32000, message: "temporary" } });
+    assert.equal((await cdp.nextJson()).error.code, -32000);
+
+    cdp.sendJson({ id: 42, sessionId: "oopif-1", method: "DOM.getDocument" });
+    const stillMappedCmd = await ext.nextJson();
+    assert.equal(stillMappedCmd.childSessionId, "oopif-1");
+    ext.sendJson({ type: "cdp_result", id: stillMappedCmd.id, result: { root: {} } });
+    assert.equal((await cdp.nextJson()).sessionId, "oopif-1");
+
+    ext.sendJson({ type: "tab", tabId: 2, targetId: "tab-2", title: "Background Update", url: "https://two.test", active: false });
+    ext.sendJson({ type: "ping" });
+    await ext.nextJson();
+    const roomsNoSteal = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms`)).json();
+    assert.equal(roomsNoSteal.rooms.find((r) => r.room === "default").tab.targetId, "tab-1");
+
+    ext.sendJson({
+      type: "identity",
+      deviceId: "bad id!!",
+      deviceName: "Valid Name",
+      platform: "Chrome on Linux",
+    });
+    ext.sendJson({ type: "ping" });
+    await ext.nextJson();
+    const roomsBadId = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms`)).json();
+    assert.equal(roomsBadId.rooms.find((r) => r.room === "default").identity.deviceId, "");
+    assert.equal(roomsBadId.rooms.find((r) => r.room === "default").identity.deviceName, "Valid Name");
+
     ext.sendJson({
       type: "cdp_event",
       tabId: 2,
@@ -1053,6 +1085,13 @@ describe("identity, full browser access, multi-tab & child sessions", () => {
     ext.sendJson({ type: "cdp_result", id: closeMsg.id, result: { success: true } });
     ext.sendJson({ type: "tab_removed", tabId: 3, targetId: "tab-3", reason: "Target closed" });
     assert.deepEqual((await cdp.nextJson()).result, { success: true });
+
+    ext.sendJson({ type: "browser_info", product: "Chrome/130.0.1", userAgent: "Mozilla/5.0", protocolVersion: "1.3", fullAccess: false, capabilities: ["single-tab"] });
+    ext.sendJson({ type: "download", download: { id: 99, filename: "/tmp/secret.pdf", state: "complete" } });
+    ext.sendJson({ type: "ping" });
+    await ext.nextJson();
+    const roomsSingle = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms`)).json();
+    assert.equal(roomsSingle.rooms.find((r) => r.room === "default").downloads.length, 0);
 
     ext.close();
     await new Promise((r) => setTimeout(r, 30));

@@ -34,6 +34,7 @@ let isAuthed = false;
 let debuggerAttached = false;
 let keepaliveTimer = null;
 let reconnectTimer = null;
+let reconnectInFlight = null;
 let lastPingSentAt = 0;
 let latencyMs = null;
 let actionCount = 0;
@@ -84,9 +85,9 @@ function extractChromeVersion(ua) {
   return match ? match[1] : "";
 }
 
-function isAttachableUrl(rawUrl) {
+function isAttachableUrl(rawUrl, { allowEmpty = false } = {}) {
   if (typeof rawUrl !== "string" || !rawUrl) {
-    return true;
+    return allowEmpty;
   }
   const lower = rawUrl.toLowerCase();
   for (const prefix of BLOCKED_URL_PREFIXES) {
@@ -107,7 +108,10 @@ function isAllowedCreateUrl(rawUrl) {
   }
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    return isAttachableUrl(rawUrl, { allowEmpty: false });
   } catch {
     return false;
   }
@@ -927,6 +931,7 @@ function scheduleReconnect(reason) {
   }
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
+    void chrome.alarms.clear(RECONNECT_ALARM);
     void attemptReconnect();
   }, delayMs);
   void chrome.alarms.create(RECONNECT_ALARM, {
@@ -954,6 +959,12 @@ async function detachDebuggerSafe(tabId) {
   } catch {}
 }
 
+async function detachTabIds(tabIds) {
+  for (const tid of tabIds) {
+    await detachDebuggerSafe(tid);
+  }
+}
+
 async function detachAllTabs() {
   const tabIds = Array.from(attachedTabs.keys());
   if (tabIds.length === 0 && debuggerAttached && activeTabId !== null) {
@@ -961,9 +972,7 @@ async function detachAllTabs() {
   }
   attachedTabs.clear();
   debuggerAttached = false;
-  for (const tid of tabIds) {
-    await detachDebuggerSafe(tid);
-  }
+  await detachTabIds(tabIds);
 }
 
 function syncActiveTabSummary() {
@@ -1090,7 +1099,15 @@ async function disconnect(reason, badge = null, { clearWant = true, allowRetry =
   const mySeq = ++connectSeq;
   stopKeepalive();
 
+  const sockSnapshot = activeSocket;
+  const tabIdSnapshot = activeTabId;
+  const wasAttachedSnapshot = debuggerAttached;
+  const attachedIdsSnapshot = Array.from(attachedTabs.keys());
+
   const stored = await chrome.storage.local.get(["token"]);
+  if (mySeq !== connectSeq) {
+    return false;
+  }
   const paired = isPairedToken(stored.token);
   const shouldRetry =
     allowRetry &&
@@ -1108,39 +1125,31 @@ async function disconnect(reason, badge = null, { clearWant = true, allowRetry =
     void persistConnectionPrefs();
   }
 
-  const sock = activeSocket;
-  const tabId = activeTabId;
-  const wasAttached = debuggerAttached;
-
   activeSocket = null;
   connectingTabId = null;
   isAuthed = false;
   latencyMs = null;
   lastPingSentAt = 0;
-
-  if (sock) {
-    try {
-      if (sock.readyState === WebSocket.OPEN) {
-        sock.send(JSON.stringify({ type: "detached", reason }));
-      }
-      sock.close(1000, reason);
-    } catch {}
-  }
-
-  if (wasAttached || attachedTabs.size > 0) {
-    if (attachedTabs.size > 0) {
-      await detachAllTabs();
-    } else if (tabId !== null) {
-      debuggerAttached = false;
-      await detachDebuggerSafe(tabId);
-    }
-  } else {
-    debuggerAttached = false;
-  }
-
+  attachedTabs.clear();
+  debuggerAttached = false;
   activeTabId = null;
   activeTargetId = null;
   activeTabInfo = { title: "", url: "" };
+
+  if (sockSnapshot) {
+    try {
+      if (sockSnapshot.readyState === WebSocket.OPEN) {
+        sockSnapshot.send(JSON.stringify({ type: "detached", reason }));
+      }
+      sockSnapshot.close(1000, reason);
+    } catch {}
+  }
+
+  if (attachedIdsSnapshot.length > 0) {
+    await detachTabIds(attachedIdsSnapshot);
+  } else if (wasAttachedSnapshot && tabIdSnapshot !== null) {
+    await detachDebuggerSafe(tabIdSnapshot);
+  }
 
   if (mySeq !== connectSeq) {
     return false;
@@ -1197,36 +1206,60 @@ async function fetchRelayWsUrl(discoveryUrl) {
 }
 
 async function attemptReconnect() {
-  await ensureHydrated();
-  if (!wantsConnected || !autoReconnect || isBusySharing()) {
-    return;
+  if (reconnectInFlight) {
+    return reconnectInFlight;
   }
-  let tab = null;
-  if (fullAccess) {
-    const allTabs = await chrome.tabs.query({}).catch(() => []);
-    tab = allTabs.find((t) => t?.active) || allTabs[0] || { id: 0, title: "", url: "about:blank" };
-  } else if (lastTargetTabId !== null) {
-    try {
-      tab = await chrome.tabs.get(lastTargetTabId);
-    } catch {
-      tab = null;
+  reconnectInFlight = (async () => {
+    await ensureHydrated();
+    if (!wantsConnected || !autoReconnect || isBusySharing()) {
+      return;
     }
-    if (!tab) {
+    let tab = null;
+    if (fullAccess) {
+      const allTabs = await chrome.tabs.query({}).catch(() => []);
+      tab = allTabs.find((t) => t?.active) || allTabs[0] || { id: 0, title: "", url: "about:blank" };
+    } else if (lastTargetTabId !== null) {
+      try {
+        tab = await chrome.tabs.get(lastTargetTabId);
+      } catch {
+        tab = null;
+      }
+      if (!tab) {
+        const tabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+        tab = tabs[0] || null;
+      }
+    } else {
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
       tab = tabs[0] || null;
     }
-  } else {
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
-    tab = tabs[0] || null;
+    if (!wantsConnected || !autoReconnect || isBusySharing()) {
+      return;
+    }
+    if (!tab || tab.id === undefined) {
+      scheduleReconnect("Open a web tab to reconnect.");
+      return;
+    }
+    await connectTab(tab, { isRetry: true });
+  })();
+  try {
+    return await reconnectInFlight;
+  } finally {
+    reconnectInFlight = null;
   }
-  if (!tab || tab.id === undefined) {
-    scheduleReconnect("Open a web tab to reconnect.");
-    return;
-  }
-  await connectTab(tab, { isRetry: true });
 }
 
 async function handleExtensionControlMessage(msg, mySeq, sock) {
+  if (!fullAccess) {
+    if (mySeq === connectSeq && activeSocket === sock) {
+      sendJson({
+        type: "cdp_result",
+        id: msg.id,
+        error: { code: -32000, message: "Single-tab relay mode: target control is disabled." },
+      });
+    }
+    return;
+  }
+
   if (msg.type === "create_target") {
     const url = typeof msg.url === "string" && msg.url.trim() ? msg.url.trim() : "about:blank";
     if (!isAllowedCreateUrl(url)) {
@@ -1245,22 +1278,31 @@ async function handleExtensionControlMessage(msg, mySeq, sock) {
       } else {
         created = await chrome.tabs.create({ url, active: !msg.background });
       }
+      if (!fullAccess || mySeq !== connectSeq || activeSocket !== sock) {
+        return;
+      }
       if (!created || created.id === undefined) {
         throw new Error("Chrome did not return a created tab.");
       }
       const entry = await attachSingleTab(created, mySeq);
-      if (entry && mySeq === connectSeq && activeSocket === sock) {
-        sendJson({ type: "tab", ...entry });
-        updateSharingBadge();
-        broadcastState();
+      if (!fullAccess || mySeq !== connectSeq || activeSocket !== sock) {
+        if (entry) {
+          attachedTabs.delete(entry.tabId);
+          await detachDebuggerSafe(entry.tabId);
+        }
+        return;
       }
-      if (mySeq === connectSeq && activeSocket === sock) {
-        sendJson({
-          type: "cdp_result",
-          id: msg.id,
-          result: { targetId: entry ? entry.targetId : `tab-${created.id}` },
-        });
+      if (!entry) {
+        throw new Error("Could not attach debugger to the created tab.");
       }
+      sendJson({ type: "tab", ...entry, active: !msg.background });
+      updateSharingBadge();
+      broadcastState();
+      sendJson({
+        type: "cdp_result",
+        id: msg.id,
+        result: { targetId: entry.targetId },
+      });
     } catch (err) {
       if (mySeq === connectSeq && activeSocket === sock) {
         sendJson({
@@ -1275,14 +1317,26 @@ async function handleExtensionControlMessage(msg, mySeq, sock) {
 
   if (msg.type === "close_target") {
     const tabId = Number(msg.tabId);
-    const targetId = typeof msg.targetId === "string" ? msg.targetId : `tab-${tabId}`;
-    try {
-      if (Number.isFinite(tabId) && chrome.tabs?.remove) {
-        attachedTabs.delete(tabId);
-        syncActiveTabSummary();
-        await detachDebuggerSafe(tabId);
-        await chrome.tabs.remove(tabId);
+    const known = Number.isFinite(tabId) ? attachedTabs.get(tabId) : null;
+    if (!known || (typeof msg.targetId === "string" && msg.targetId && msg.targetId !== known.targetId)) {
+      if (mySeq === connectSeq && activeSocket === sock) {
+        sendJson({
+          type: "cdp_result",
+          id: msg.id,
+          error: { code: -32000, message: "Target not found." },
+        });
       }
+      return;
+    }
+    const targetId = known.targetId;
+    try {
+      if (!chrome.tabs?.remove) {
+        throw new Error("Tab removal is unavailable.");
+      }
+      await chrome.tabs.remove(tabId);
+      attachedTabs.delete(tabId);
+      syncActiveTabSummary();
+      await detachDebuggerSafe(tabId);
       if (mySeq === connectSeq && activeSocket === sock) {
         sendJson({ type: "cdp_result", id: msg.id, result: { success: true } });
         sendJson({ type: "tab_removed", tabId, targetId, reason: "Target closed" });
@@ -1303,14 +1357,27 @@ async function handleExtensionControlMessage(msg, mySeq, sock) {
 
   if (msg.type === "activate_target") {
     const tabId = Number(msg.tabId);
+    const known = Number.isFinite(tabId) ? attachedTabs.get(tabId) : null;
+    if (!known || (typeof msg.targetId === "string" && msg.targetId && msg.targetId !== known.targetId)) {
+      if (mySeq === connectSeq && activeSocket === sock) {
+        sendJson({
+          type: "cdp_result",
+          id: msg.id,
+          error: { code: -32000, message: "Target not found." },
+        });
+      }
+      return;
+    }
     try {
-      if (Number.isFinite(tabId)) {
-        const updated = await chrome.tabs.update(tabId, { active: true });
-        if (updated?.windowId !== undefined && chrome.windows?.update) {
-          await chrome.windows.update(updated.windowId, { focused: true }).catch(() => {});
-        }
+      const updated = await chrome.tabs.update(tabId, { active: true });
+      if (updated?.windowId !== undefined && chrome.windows?.update) {
+        await chrome.windows.update(updated.windowId, { focused: true }).catch(() => {});
       }
       if (mySeq === connectSeq && activeSocket === sock) {
+        activeTabId = known.tabId;
+        activeTargetId = known.targetId;
+        activeTabInfo = { title: known.title || "", url: known.url || "" };
+        sendJson({ type: "tab", ...known, active: true });
         sendJson({ type: "cdp_result", id: msg.id, result: {} });
       }
     } catch (err) {
@@ -1407,10 +1474,14 @@ async function connectTab(tab, { isRetry = false } = {}) {
   if (fullAccess) {
     const allTabs = await chrome.tabs.query({}).catch(() => [tab]);
     const list = Array.isArray(allTabs) && allTabs.length > 0 ? allTabs : [tab];
+    const localAttached = [];
     for (const candidate of list) {
-      await attachSingleTab(candidate, mySeq);
+      const entry = await attachSingleTab(candidate, mySeq);
+      if (entry) {
+        localAttached.push(entry.tabId);
+      }
       if (mySeq !== connectSeq) {
-        await detachAllTabs();
+        await detachTabIds(localAttached);
         return;
       }
     }
@@ -1694,6 +1765,17 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 
   if (method === "Page.frameNavigated" && params?.frame && !params.frame.parentId) {
     if (typeof params.frame.url === "string") {
+      if (!isAttachableUrl(params.frame.url, { allowEmpty: false })) {
+        if (known) {
+          attachedTabs.delete(tabId);
+          syncActiveTabSummary();
+          void detachDebuggerSafe(tabId);
+          sendJson({ type: "tab_removed", tabId, targetId, reason: "blocked_url" });
+          updateSharingBadge();
+          broadcastState();
+        }
+        return;
+      }
       if (known) {
         known.url = params.frame.url;
       }
@@ -1706,6 +1788,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         targetId,
         title: known ? known.title : activeTabInfo.title,
         url: params.frame.url,
+        active: false,
       });
     }
   }
@@ -1718,16 +1801,18 @@ chrome.debugger.onDetach.addListener((source, reason) => {
     void disconnect("canceled_by_user", null, { clearWant: true, allowRetry: false });
     return;
   }
-  if (fullAccess && isAuthed && activeSocket) {
-    const known = attachedTabs.get(tabId);
+  const known = attachedTabs.get(tabId);
+  if (fullAccess) {
     if (!known) {
       return;
     }
     attachedTabs.delete(tabId);
     syncActiveTabSummary();
-    sendJson({ type: "tab_removed", tabId, targetId: known.targetId, reason: reason || "detached" });
-    updateSharingBadge();
-    broadcastState();
+    if (isAuthed && activeSocket) {
+      sendJson({ type: "tab_removed", tabId, targetId: known.targetId, reason: reason || "detached" });
+      updateSharingBadge();
+      broadcastState();
+    }
     return;
   }
   if (tabId !== activeTabId) {
@@ -1738,16 +1823,18 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (fullAccess && isAuthed && activeSocket) {
-    const known = attachedTabs.get(tabId);
+  const known = attachedTabs.get(tabId);
+  if (fullAccess) {
     if (!known) {
       return;
     }
     attachedTabs.delete(tabId);
     syncActiveTabSummary();
-    sendJson({ type: "tab_removed", tabId, targetId: known.targetId, reason: "tab_closed" });
-    updateSharingBadge();
-    broadcastState();
+    if (isAuthed && activeSocket) {
+      sendJson({ type: "tab_removed", tabId, targetId: known.targetId, reason: "tab_closed" });
+      updateSharingBadge();
+      broadcastState();
+    }
     return;
   }
   if (tabId !== activeTabId) {
@@ -1761,13 +1848,13 @@ chrome.tabs.onCreated?.addListener((tab) => {
   if (!fullAccess || !isAuthed || !activeSocket || !tab || tab.id === undefined) {
     return;
   }
-  if (!isAttachableUrl(tab.url || "")) {
+  if (!isAttachableUrl(tab.url || "", { allowEmpty: false })) {
     return;
   }
   const mySeq = connectSeq;
   void attachSingleTab(tab, mySeq).then((entry) => {
-    if (entry && mySeq === connectSeq && isAuthed && activeSocket) {
-      sendJson({ type: "tab", ...entry });
+    if (entry && mySeq === connectSeq && isAuthed && activeSocket && fullAccess) {
+      sendJson({ type: "tab", ...entry, active: Boolean(tab.active) });
       updateSharingBadge();
       broadcastState();
     }
@@ -1780,6 +1867,15 @@ chrome.tabs.onUpdated?.addListener((tabId, changeInfo, tab) => {
   }
   const known = attachedTabs.get(tabId);
   if (known) {
+    if (typeof changeInfo.url === "string" && changeInfo.url && !isAttachableUrl(changeInfo.url, { allowEmpty: false })) {
+      attachedTabs.delete(tabId);
+      syncActiveTabSummary();
+      void detachDebuggerSafe(tabId);
+      sendJson({ type: "tab_removed", tabId, targetId: known.targetId, reason: "blocked_url" });
+      updateSharingBadge();
+      broadcastState();
+      return;
+    }
     let changed = false;
     if (typeof changeInfo.title === "string" && changeInfo.title !== known.title) {
       known.title = changeInfo.title;
@@ -1793,16 +1889,16 @@ chrome.tabs.onUpdated?.addListener((tabId, changeInfo, tab) => {
       if (tabId === activeTabId) {
         activeTabInfo = { title: known.title, url: known.url };
       }
-      sendJson({ type: "tab", ...known });
+      sendJson({ type: "tab", ...known, active: false });
       broadcastState();
     }
     return;
   }
-  if (fullAccess && tab && (changeInfo.url || changeInfo.status === "complete") && isAttachableUrl(tab.url || "")) {
+  if (fullAccess && tab && (changeInfo.url || changeInfo.status === "complete") && isAttachableUrl(tab.url || "", { allowEmpty: false })) {
     const mySeq = connectSeq;
     void attachSingleTab(tab, mySeq).then((entry) => {
-      if (entry && mySeq === connectSeq && isAuthed && activeSocket) {
-        sendJson({ type: "tab", ...entry });
+      if (entry && mySeq === connectSeq && isAuthed && activeSocket && fullAccess) {
+        sendJson({ type: "tab", ...entry, active: false });
         updateSharingBadge();
         broadcastState();
       }
@@ -1811,14 +1907,15 @@ chrome.tabs.onUpdated?.addListener((tabId, changeInfo, tab) => {
 });
 
 function reportDownloadItem(item) {
-  if (!isAuthed || !activeSocket || !item) {
+  if (!fullAccess || !isAuthed || !activeSocket || !item) {
     return;
   }
+  const baseName = String(item.filename || "").split(/[\\/]/).pop() || "";
   sendJson({
     type: "download",
     download: {
       id: item.id,
-      filename: item.filename || "",
+      filename: baseName,
       state: item.state || "in_progress",
       mime: item.mime || "",
       totalBytes: typeof item.totalBytes === "number" ? item.totalBytes : 0,
@@ -1971,6 +2068,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         clearReconnectSchedule({ resetAttempt: true });
       }
       await persistConnectionPrefs();
+      if (autoReconnect && wantsConnected && !isBusySharing()) {
+        const stored = await chrome.storage.local.get(["token"]);
+        if (isPairedToken(stored.token)) {
+          scheduleReconnect("Waiting for runner.");
+        }
+      }
       broadcastState();
       return { ok: true, autoReconnect, popupStatus: await getPopupStatus() };
     }
