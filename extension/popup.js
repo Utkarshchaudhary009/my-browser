@@ -1,15 +1,22 @@
 const Updater = globalThis.MyBrowserUpdater;
+const Identity = globalThis.MyBrowserIdentity;
+const Reconnect = globalThis.MyBrowserReconnect;
 const HAS_EXTENSION_RUNTIME =
   typeof chrome !== "undefined" &&
   Boolean(chrome?.runtime?.sendMessage) &&
   Boolean(chrome?.runtime?.getManifest);
 
 const popupShell = document.getElementById("popupShell");
+const brandBtn = document.getElementById("brandBtn");
 const brandLabel = document.getElementById("brandLabel");
+const brandPencil = document.getElementById("brandPencil");
+const brandInput = document.getElementById("brandInput");
 const settingsBtn = document.getElementById("settingsBtn");
 const settingsDot = document.getElementById("settingsDot");
 const mascotSvg = document.getElementById("mascotSvg");
 const mascotZzz = document.getElementById("mascotZzz");
+const mascotSparkleLeft = document.getElementById("mascotSparkleLeft");
+const mascotSparkleRight = document.getElementById("mascotSparkleRight");
 const mascotSpinner = document.getElementById("mascotSpinner");
 const faceSleep = document.getElementById("faceSleep");
 const faceWink = document.getElementById("faceWink");
@@ -19,6 +26,10 @@ const stateBadgeWrap = document.getElementById("stateBadgeWrap");
 const stateBadge = document.getElementById("stateBadge");
 const popupTitle = document.getElementById("popupTitle");
 const popupSubtitle = document.getElementById("popupSubtitle");
+const retryBox = document.getElementById("retryBox");
+const retryFill = document.getElementById("retryFill");
+const retryCountdown = document.getElementById("retryCountdown");
+const retryStopBtn = document.getElementById("retryStopBtn");
 const updateSlot = document.getElementById("updateSlot");
 const updateBanner = document.getElementById("updateBanner");
 const updateSpinner = document.getElementById("updateSpinner");
@@ -29,15 +40,25 @@ const updateActionBtn = document.getElementById("updateActionBtn");
 const primaryBtn = document.getElementById("primaryBtn");
 const popupStatus = document.getElementById("popupStatus");
 const standaloneNote = document.getElementById("standaloneNote");
+const pairedControls = document.getElementById("pairedControls");
+const fullAccessToggle = document.getElementById("fullAccessToggle");
+const fullAccessDesc = document.getElementById("fullAccessDesc");
+const autoReconnectToggle = document.getElementById("autoReconnectToggle");
+const autoReconnectDesc = document.getElementById("autoReconnectDesc");
 const detailsToggle = document.getElementById("detailsToggle");
 const detailsSummary = document.getElementById("detailsSummary");
 const detailsPanel = document.getElementById("detailsPanel");
 const detailsVersion = document.getElementById("detailsVersion");
 const detailsCheckBtn = document.getElementById("detailsCheckBtn");
+const deviceIdRow = document.getElementById("deviceIdRow");
+const copyDeviceIdBtn = document.getElementById("copyDeviceIdBtn");
+const detailsDeviceId = document.getElementById("detailsDeviceId");
 const relayRow = document.getElementById("relayRow");
 const detailsRelayMode = document.getElementById("detailsRelayMode");
 const roomRow = document.getElementById("roomRow");
 const detailsRoom = document.getElementById("detailsRoom");
+const actionsRow = document.getElementById("actionsRow");
+const detailsActions = document.getElementById("detailsActions");
 const pairingHelp = document.getElementById("pairingHelp");
 
 let currentState = {
@@ -47,6 +68,15 @@ let currentState = {
   directRelayUrl: "",
   tabTitle: "",
   tabUrl: "",
+  tabCount: 0,
+  fullAccess: true,
+  autoReconnect: true,
+  wantsConnected: false,
+  nextRetryAt: 0,
+  reconnectAttempt: 0,
+  latencyMs: null,
+  actionCount: 0,
+  identity: Identity.normalizeIdentity({}, navigator.userAgent),
   lastError: "",
   dismissedUpdateVersion: "",
   updateInfo: Updater.normalizeUpdateState(
@@ -56,6 +86,7 @@ let currentState = {
 };
 let busy = false;
 let updateActionMode = "";
+let retryTickTimer = null;
 
 function getManifestVersion() {
   if (!HAS_EXTENSION_RUNTIME) {
@@ -86,19 +117,66 @@ function sendRuntimeMessage(msg) {
   });
 }
 
-function setFace(mode) {
-  faceSleep.hidden = mode !== "sleep";
-  faceWink.hidden = mode !== "wink";
-  faceSearch.hidden = mode !== "search";
-  faceError.hidden = mode !== "error";
+function setSvgVisible(el, visible) {
+  el.style.display = visible ? "" : "none";
+  if (visible) {
+    el.removeAttribute("hidden");
+  } else {
+    el.setAttribute("hidden", "");
+  }
+}
+
+function setFace(mode, isUpdated = false) {
+  setSvgVisible(faceSleep, mode === "sleep");
+  setSvgVisible(faceWink, mode === "wink");
+  setSvgVisible(faceSearch, mode === "search");
+  setSvgVisible(faceError, mode === "error");
   mascotZzz.hidden = mode !== "sleep";
   mascotSpinner.hidden = mode !== "search";
-  mascotSvg.className =
+  mascotSparkleLeft.hidden = mode !== "wink";
+  mascotSparkleRight.hidden = mode !== "wink";
+  if (mode === "wink") {
+    mascotSparkleRight.textContent = isUpdated ? "↑" : "♥";
+  }
+  mascotSvg.setAttribute(
+    "class",
     mode === "wink"
       ? "mascot-svg wink"
       : mode === "error"
         ? "mascot-svg err"
-        : "mascot-svg";
+        : "mascot-svg",
+  );
+}
+
+function stopRetryCountdown() {
+  if (retryTickTimer !== null) {
+    clearInterval(retryTickTimer);
+    retryTickTimer = null;
+  }
+}
+
+function updateRetryProgress() {
+  if (currentState.state !== "retrying" || !currentState.nextRetryAt) {
+    stopRetryCountdown();
+    retryBox.hidden = true;
+    return;
+  }
+  retryBox.hidden = false;
+  const totalMs = Reconnect.getReconnectDelayMs(Math.max(0, (currentState.reconnectAttempt || 1) - 1));
+  const remainingSec = Reconnect.formatSecondsRemaining(currentState.nextRetryAt);
+  const remainingMs = Math.max(0, currentState.nextRetryAt - Date.now());
+  const pct = Math.max(6, Math.min(100, Math.round(((totalMs - remainingMs) / totalMs) * 100)));
+  retryFill.style.width = `${pct}%`;
+  retryCountdown.textContent = `Next try in ${remainingSec} ${remainingSec === 1 ? "second" : "seconds"}`;
+  popupSubtitle.textContent = `Retries automatically. You can close your laptop.`;
+}
+
+function startRetryCountdown() {
+  stopRetryCountdown();
+  updateRetryProgress();
+  if (currentState.state === "retrying" && currentState.nextRetryAt) {
+    retryTickTimer = setInterval(updateRetryProgress, 500);
+  }
 }
 
 function renderUpdateBanner(info, viewState) {
@@ -196,25 +274,49 @@ function renderUpdateBanner(info, viewState) {
 function renderPopup(next) {
   const version = getManifestVersion();
   const info = Updater.normalizeUpdateState(next.updateInfo || {}, version);
+  const nextIdentity = Identity.normalizeIdentity(
+    next.identity || currentState.identity,
+    navigator.userAgent,
+  );
   currentState = {
     ...currentState,
     ...next,
+    identity: nextIdentity,
     updateInfo: info,
   };
 
   const viewState = currentState.state || "idle";
+  const isFullAccess = currentState.fullAccess !== false;
+  const isAutoReconnect = currentState.autoReconnect !== false;
+  const isPaired = Boolean(currentState.paired);
+  const isUpdated = info.state === "updated" || Boolean(info.justUpdatedTo);
+  const isRevoked =
+    viewState === "error" && /revoked|auth rejected/i.test(currentState.lastError || "");
+
   popupShell.className = `popup-shell state-${viewState}`;
-  brandLabel.textContent = "My Browser";
+  brandLabel.textContent = isPaired
+    ? nextIdentity.deviceName || Identity.DEFAULT_DEVICE_NAME
+    : "My Browser";
+  brandBtn.disabled = !isPaired;
+  if (!isPaired && !brandInput.hidden) {
+    brandInput.hidden = true;
+    brandBtn.hidden = false;
+  }
+  setSvgVisible(brandPencil, isPaired);
+  brandBtn.title = isPaired ? "Rename this browser" : "My Browser";
+
   popupSubtitle.className = "popup-subtitle";
   stateBadgeWrap.hidden = true;
   primaryBtn.disabled = busy;
   detailsCheckBtn.disabled = busy;
   updateActionBtn.disabled = busy;
   setupCommandBtn.disabled = busy;
+  fullAccessToggle.disabled = busy;
+  autoReconnectToggle.disabled = busy;
+  retryStopBtn.disabled = busy;
 
-  const isUpdated = info.state === "updated" || Boolean(info.justUpdatedTo);
   if (viewState === "unpaired") {
-    setFace(isUpdated ? "wink" : "sleep");
+    setFace(isUpdated ? "wink" : "sleep", isUpdated);
     popupTitle.textContent = "Pair this browser";
     popupSubtitle.textContent = "Enter a 6-digit code once to connect to your runner.";
     primaryBtn.className = "btn primary lg";
@@ -225,41 +327,91 @@ function renderPopup(next) {
     popupSubtitle.textContent = "Finding your runner with auto-discovery.";
     primaryBtn.className = "btn outline lg";
     primaryBtn.textContent = "Cancel";
+  } else if (viewState === "retrying") {
+    setFace("search");
+    stateBadgeWrap.hidden = false;
+    stateBadge.className = "badge amber";
+    stateBadge.textContent = "Retrying";
+    popupTitle.textContent = "Waiting for runner";
+    popupSubtitle.textContent = "Retries automatically. You can close your laptop.";
+    primaryBtn.className = "btn primary lg";
+    primaryBtn.textContent = "Try now";
   } else if (viewState === "sharing") {
-    setFace("wink");
+    setFace("wink", false);
     stateBadgeWrap.hidden = false;
     stateBadge.className = "badge mint";
     stateBadge.textContent = "Live";
-    popupTitle.textContent = "Sharing this tab";
-    const displayUrl = currentState.tabUrl || currentState.tabTitle || "Connected tab";
-    popupSubtitle.textContent = displayUrl.replace(/^https?:\/\//, "");
-    popupSubtitle.className = "popup-subtitle url";
-    primaryBtn.className = "btn stop lg";
-    primaryBtn.textContent = "Stop sharing";
+    if (isFullAccess) {
+      const count = Number(currentState.tabCount || 0);
+      popupTitle.textContent = "Browser connected";
+      popupSubtitle.textContent =
+        count === 1
+          ? "1 tab, popups, and iframes attached."
+          : `${count} tabs, popups, and iframes attached.`;
+      primaryBtn.className = "btn stop lg";
+      primaryBtn.textContent = "Disconnect";
+    } else {
+      popupTitle.textContent = "Sharing this tab";
+      const displayUrl = currentState.tabUrl || currentState.tabTitle || "Connected tab";
+      popupSubtitle.textContent = displayUrl.replace(/^https?:\/\//, "");
+      popupSubtitle.className = "popup-subtitle url";
+      primaryBtn.className = "btn stop lg";
+      primaryBtn.textContent = "Stop sharing";
+    }
   } else if (viewState === "error") {
     setFace("error");
     stateBadgeWrap.hidden = false;
     stateBadge.className = "badge rose";
     stateBadge.textContent = "Action needed";
-    popupTitle.textContent = "Could not connect";
-    popupSubtitle.textContent =
-      currentState.lastError || "Check your pairing settings and try again.";
-    primaryBtn.className = "btn dark lg";
-    primaryBtn.textContent = "Try again";
+    if (isRevoked) {
+      popupTitle.textContent = "Pairing revoked";
+      popupSubtitle.textContent = "This device token was revoked. Pair again to reconnect.";
+      primaryBtn.className = "btn dark lg";
+      primaryBtn.textContent = "Pair again";
+    } else {
+      popupTitle.textContent = "Could not connect";
+      popupSubtitle.textContent =
+        currentState.lastError || "Check your pairing settings and try again.";
+      primaryBtn.className = "btn dark lg";
+      primaryBtn.textContent = "Try again";
+    }
   } else {
-    setFace(isUpdated ? "wink" : "sleep");
-    popupTitle.textContent = "Ready to share";
-    popupSubtitle.textContent = "Shares only the tab you choose.";
-    primaryBtn.className = "btn primary lg";
-    primaryBtn.textContent = "Share this tab";
+    setFace(isUpdated ? "wink" : "sleep", isUpdated);
+    if (isFullAccess) {
+      popupTitle.textContent = "Ready to connect";
+      popupSubtitle.textContent = "Shares all tabs, popups, and iframes with your runner.";
+      primaryBtn.className = "btn primary lg";
+      primaryBtn.textContent = "Connect browser";
+    } else {
+      popupTitle.textContent = "Ready to share";
+      popupSubtitle.textContent = "Shares only the tab you choose.";
+      primaryBtn.className = "btn primary lg";
+      primaryBtn.textContent = "Share this tab";
+    }
   }
 
+  startRetryCountdown();
   renderUpdateBanner(info, viewState);
 
+  pairedControls.hidden = !isPaired;
+  detailsToggle.className = isPaired ? "details-toggle popup-footer-divider" : "details-toggle";
+  fullAccessToggle.setAttribute("aria-checked", isFullAccess ? "true" : "false");
+  fullAccessDesc.textContent = isFullAccess
+    ? "All tabs, popups, and iframes"
+    : "Only the tab you choose";
+  autoReconnectToggle.setAttribute("aria-checked", isAutoReconnect ? "true" : "false");
+  autoReconnectDesc.textContent = isAutoReconnect
+    ? "Retries when the runner disconnects"
+    : "Reconnect manually";
+
   detailsVersion.textContent = info.currentVersion;
+  const room = currentState.room || "default";
   if (viewState === "sharing") {
-    detailsSummary.textContent = `Room ${currentState.room || "default"}`;
-  } else if (currentState.paired) {
+    detailsSummary.textContent =
+      typeof currentState.latencyMs === "number"
+        ? `${currentState.latencyMs} milliseconds, ${room} room`
+        : `Room ${room}`;
+  } else if (isPaired) {
     detailsSummary.textContent =
       info.state === "available" && info.latestVersion
         ? `Version ${info.currentVersion}, update available`
@@ -268,14 +420,18 @@ function renderPopup(next) {
     detailsSummary.textContent = "How pairing works";
   }
 
-  relayRow.hidden = !currentState.paired;
-  roomRow.hidden = !currentState.paired;
-  pairingHelp.hidden = currentState.paired;
-  if (currentState.paired) {
+  deviceIdRow.hidden = !isPaired;
+  relayRow.hidden = !isPaired;
+  roomRow.hidden = !isPaired;
+  actionsRow.hidden = viewState !== "sharing";
+  pairingHelp.hidden = isPaired;
+  if (isPaired) {
+    detailsDeviceId.textContent = nextIdentity.deviceId;
     detailsRelayMode.textContent = currentState.directRelayUrl
       ? "Direct relay"
       : "Auto-discovery";
-    detailsRoom.textContent = currentState.room || "default";
+    detailsRoom.textContent = room;
+    detailsActions.textContent = String(currentState.actionCount || 0);
   }
 }
 
@@ -312,6 +468,48 @@ function openSettings() {
     return;
   }
   window.location.href = "options.html";
+}
+
+function beginInlineRename() {
+  if (!currentState.paired) {
+    return;
+  }
+  brandBtn.hidden = true;
+  brandInput.hidden = false;
+  brandInput.value = currentState.identity?.deviceName || Identity.DEFAULT_DEVICE_NAME;
+  brandInput.focus();
+  brandInput.select();
+}
+
+async function commitInlineRename(save) {
+  if (brandInput.hidden) {
+    return;
+  }
+  const nextName = Identity.sanitizeDeviceName(brandInput.value) || Identity.DEFAULT_DEVICE_NAME;
+  brandInput.hidden = true;
+  brandBtn.hidden = false;
+  if (!currentState.paired || !save || nextName === currentState.identity?.deviceName) {
+    return;
+  }
+  if (!HAS_EXTENSION_RUNTIME) {
+    renderPopup({
+      ...currentState,
+      identity: { ...currentState.identity, deviceName: nextName },
+    });
+    return;
+  }
+  try {
+    const res = await sendRuntimeMessage({
+      type: "set_identity",
+      deviceName: nextName,
+    });
+    if (res.ok && res.popupStatus) {
+      renderPopup(res.popupStatus);
+      setStatus("Saved browser name.", "ok");
+    }
+  } catch (err) {
+    setStatus(err instanceof Error ? err.message : String(err), "err");
+  }
 }
 
 async function runUpdateCheck() {
@@ -394,6 +592,16 @@ async function runDismissUpdated() {
   }
 }
 
+brandBtn.addEventListener("click", beginInlineRename);
+brandInput.addEventListener("blur", () => void commitInlineRename(true));
+brandInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    void commitInlineRename(true);
+  } else if (event.key === "Escape") {
+    void commitInlineRename(false);
+  }
+});
+
 settingsBtn.addEventListener("click", openSettings);
 
 detailsToggle.addEventListener("click", () => {
@@ -404,6 +612,83 @@ detailsToggle.addEventListener("click", () => {
 
 detailsCheckBtn.addEventListener("click", () => {
   void runUpdateCheck();
+});
+
+copyDeviceIdBtn.addEventListener("click", async () => {
+  const id = currentState.identity?.deviceId || "";
+  if (!id) {
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(id);
+    detailsDeviceId.textContent = "Copied";
+    setTimeout(() => {
+      detailsDeviceId.textContent = currentState.identity?.deviceId || id;
+    }, 1200);
+  } catch {
+    setStatus(`Device ID: ${id}`, "err");
+  }
+});
+
+fullAccessToggle.addEventListener("click", async () => {
+  const next = fullAccessToggle.getAttribute("aria-checked") !== "true";
+  if (!HAS_EXTENSION_RUNTIME) {
+    renderPopup({ ...currentState, fullAccess: next });
+    return;
+  }
+  busy = true;
+  renderPopup(currentState);
+  try {
+    const res = await sendRuntimeMessage({ type: "set_full_access", enabled: next });
+    if (res.ok && res.popupStatus) {
+      renderPopup(res.popupStatus);
+    }
+  } catch (err) {
+    setStatus(err instanceof Error ? err.message : String(err), "err");
+  } finally {
+    busy = false;
+    renderPopup(currentState);
+  }
+});
+
+autoReconnectToggle.addEventListener("click", async () => {
+  const next = autoReconnectToggle.getAttribute("aria-checked") !== "true";
+  if (!HAS_EXTENSION_RUNTIME) {
+    renderPopup({ ...currentState, autoReconnect: next });
+    return;
+  }
+  busy = true;
+  renderPopup(currentState);
+  try {
+    const res = await sendRuntimeMessage({ type: "set_auto_reconnect", enabled: next });
+    if (res.ok && res.popupStatus) {
+      renderPopup(res.popupStatus);
+    }
+  } catch (err) {
+    setStatus(err instanceof Error ? err.message : String(err), "err");
+  } finally {
+    busy = false;
+    renderPopup(currentState);
+  }
+});
+
+retryStopBtn.addEventListener("click", async () => {
+  if (!HAS_EXTENSION_RUNTIME) {
+    return;
+  }
+  busy = true;
+  renderPopup(currentState);
+  try {
+    const res = await sendRuntimeMessage({ type: "stop_sharing" });
+    if (res.ok && res.popupStatus) {
+      renderPopup(res.popupStatus);
+    }
+  } catch (err) {
+    setStatus(err instanceof Error ? err.message : String(err), "err");
+  } finally {
+    busy = false;
+    renderPopup(currentState);
+  }
 });
 
 updateActionBtn.addEventListener("click", () => {
@@ -428,8 +713,10 @@ setupCommandBtn.addEventListener("click", async () => {
 });
 
 primaryBtn.addEventListener("click", async () => {
+  const isRevoked =
+    currentState.state === "error" && /revoked|auth rejected/i.test(currentState.lastError || "");
   if (!HAS_EXTENSION_RUNTIME) {
-    if (currentState.state === "unpaired") {
+    if (currentState.state === "unpaired" || isRevoked) {
       openSettings();
       return;
     }
@@ -437,7 +724,7 @@ primaryBtn.addEventListener("click", async () => {
     return;
   }
 
-  if (currentState.state === "unpaired") {
+  if (currentState.state === "unpaired" || isRevoked) {
     openSettings();
     return;
   }
@@ -449,7 +736,9 @@ primaryBtn.addEventListener("click", async () => {
     const type =
       currentState.state === "sharing" || currentState.state === "connecting"
         ? "stop_sharing"
-        : "start_sharing";
+        : currentState.state === "retrying"
+          ? "retry_now"
+          : "start_sharing";
     const res = await sendRuntimeMessage({ type });
     if (res.ok && res.popupStatus) {
       renderPopup(res.popupStatus);

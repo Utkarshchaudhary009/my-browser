@@ -9,6 +9,8 @@ import "./updater.js";
 const Updater = globalThis.MyBrowserUpdater;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const updaterSource = fs.readFileSync(path.join(__dirname, "updater.js"), "utf8");
+const identitySource = fs.readFileSync(path.join(__dirname, "identity.js"), "utf8");
+const reconnectSource = fs.readFileSync(path.join(__dirname, "reconnect.js"), "utf8");
 const backgroundSource = fs.readFileSync(
   path.join(__dirname, "background.js"),
   "utf8",
@@ -104,9 +106,15 @@ function loadBackgroundHarness({
     setInterval,
     clearInterval,
     console,
-    importScripts: (file) => {
-      if (file === "updater.js") {
-        vm.runInContext(updaterSource, context);
+    importScripts: (...files) => {
+      for (const file of files) {
+        if (file === "updater.js") {
+          vm.runInContext(updaterSource, context);
+        } else if (file === "identity.js") {
+          vm.runInContext(identitySource, context);
+        } else if (file === "reconnect.js") {
+          vm.runInContext(reconnectSource, context);
+        }
       }
     },
   };

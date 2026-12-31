@@ -322,6 +322,139 @@ code {
   transform: rotate(-3deg);
 }
 
+.popup-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.popup-footer-row + .popup-footer-row,
+.popup-footer-divider {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--divider);
+}
+
+.footer-toggle-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.footer-toggle-desc {
+  font-size: 11px;
+  color: #7d6e9b;
+}
+
+.retry-box {
+  margin: 14px auto 0;
+  max-width: 240px;
+}
+
+.retry-track {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(253, 230, 138, 0.7);
+}
+
+.retry-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #d97706;
+  transition: width 0.6s linear;
+}
+
+.retry-meta {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--amber-ink);
+}
+
+.retry-stop {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--amber-ink);
+  text-decoration: underline;
+  text-decoration-color: rgba(146, 64, 14, 0.45);
+}
+
+.retry-stop:hover {
+  text-decoration-color: var(--amber-ink);
+}
+
+.inline-name-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 2px 4px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #5e4e82;
+}
+
+.inline-name-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: rgba(42, 30, 69, 0.05);
+}
+
+.inline-name-btn:disabled {
+  cursor: default;
+  opacity: 1;
+}
+
+.inline-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inline-pencil {
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity 0.14s ease;
+}
+
+.inline-name-btn:hover .inline-pencil,
+.inline-name-btn:focus-visible .inline-pencil {
+  opacity: 0.75;
+}
+
+.inline-name-input {
+  width: 196px;
+  max-width: 100%;
+  border: 1.5px solid #7c4dda;
+  border-radius: 8px;
+  background: #fff;
+  padding: 3px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  outline: none;
+}
+
+.copy-id-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--purple);
+}
+
+.copy-id-btn:hover {
+  text-decoration: underline;
+}
+
 @media (max-width: 480px) {
   .update-banner {
     align-items: flex-start;

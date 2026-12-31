@@ -243,6 +243,39 @@
       .card-status {
         margin-top: 10px;
       }
+      .identity-name-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 4px;
+      }
+      .identity-edit-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 8px;
+      }
+      .identity-meta-row {
+        margin-top: 6px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px 12px;
+        font-size: 12px;
+        color: var(--ink-muted);
+      }
+      .pencil-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 4px;
+        border-radius: 8px;
+        color: var(--ink-soft);
+      }
+      .pencil-btn:hover {
+        background: var(--purple-soft);
+        color: var(--purple);
+      }
       @media (max-width: 480px) {
         body {
           padding: 20px 12px 36px;
@@ -371,9 +404,27 @@
 
         <section id="pairedCard" class="card" hidden>
           <div class="paired-header">
-            <div>
-              <div class="paired-kicker">Connection</div>
-              <div id="pairedTitle" class="paired-title">Room default</div>
+            <div style="min-width: 0; flex: 1;">
+              <div class="paired-kicker">Browser identity</div>
+              <div id="identityDisplayRow" class="identity-name-row">
+                <div id="pairedTitle" class="paired-title" style="margin-top: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">My Browser</div>
+                <button id="editNameBtn" class="pencil-btn" type="button" aria-label="Rename browser" title="Rename browser">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"></path>
+                  </svg>
+                </button>
+              </div>
+              <div id="identityEditRow" class="identity-edit-row" hidden>
+                <input id="identityNameInput" class="field-input" type="text" maxlength="48" aria-label="Browser name" style="padding: 6px 10px; border-radius: 10px; font-weight: 600;" />
+                <button id="saveNameBtn" class="btn dark sm" type="button">Save</button>
+              </div>
+              <div class="identity-meta-row">
+                <span id="identityPlatform">Chrome</span>
+                <span id="pairedRoom">Room "default"</span>
+                <button id="copyDeviceIdBtn" class="copy-id-btn" type="button" title="Copy device ID">
+                  <span id="identityDeviceId">----</span>
+                </button>
+              </div>
               <div id="pairedMeta" class="paired-meta">Auto-discovery</div>
             </div>
             <span class="badge mint">Paired</span>
@@ -397,6 +448,30 @@
             />
             <button id="rePairBtn" class="btn primary" type="button">Pair</button>
           </div>
+        </section>
+
+        <section class="card compact toggle-row">
+          <div>
+            <div class="toggle-title">Full browser access</div>
+            <div class="toggle-desc">
+              This lets your runner control all web tabs, popups, and cross-origin iframes. It can open new tabs and windows.
+            </div>
+          </div>
+          <button id="fullAccessToggle" class="switch" type="button" role="switch" aria-checked="true" aria-label="Full browser access">
+            <span class="switch-thumb"></span>
+          </button>
+        </section>
+
+        <section class="card compact toggle-row">
+          <div>
+            <div class="toggle-title">Auto-reconnect</div>
+            <div class="toggle-desc">
+              My Browser retries the connection if your runner restarts or your laptop sleeps. It waits longer between each attempt.
+            </div>
+          </div>
+          <button id="autoReconnectToggle" class="switch" type="button" role="switch" aria-checked="true" aria-label="Auto-reconnect">
+            <span class="switch-thumb"></span>
+          </button>
         </section>
 
         <details class="card compact">
@@ -451,6 +526,7 @@
     </main>
 
     <script src="updater.js"></script>
+    <script src="identity.js"></script>
     <script src="options.js"></script>
   </body>
 </html>

@@ -911,3 +911,197 @@ describe("TV-style pairing & multi-room isolation", () => {
     assert.equal(sawRateLimit, true);
   });
 });
+
+describe("identity, full browser access, multi-tab & child sessions", () => {
+  test("sanitizes identity, routes multi-tab and OOPIF child sessions, handles target lifecycle, dialogs, and downloads", async () => {
+    const srv = await startTestServer();
+    const ext = await connectRawWs(srv.extPort, "/ext");
+    ext.sendJson({ type: "auth", token: TEST_TOKEN });
+    assert.deepEqual(await ext.nextJson(), { type: "auth_ok", room: "default" });
+
+    ext.sendJson({
+      type: "identity",
+      deviceId: "7F3A-92C1",
+      deviceName: "  Utkarsh's\u0000\u202e Laptop  ",
+      platform: "Chrome on Linux",
+      browserVersion: "130.0.1",
+    });
+    ext.sendJson({
+      type: "browser_info",
+      product: "Chrome/130.0.1",
+      userAgent: "Mozilla/5.0 Chrome/130.0.1",
+      protocolVersion: "1.3",
+      fullAccess: true,
+      capabilities: ["multi-tab", "child-sessions", "downloads"],
+    });
+    ext.sendJson({
+      type: "tabs",
+      tabs: [
+        { tabId: 1, targetId: "tab-1", title: "One", url: "https://one.test" },
+        { tabId: 2, targetId: "tab-2", title: "Two", url: "https://two.test" },
+      ],
+    });
+    ext.sendJson({
+      type: "download",
+      download: {
+        id: 55,
+        filename: "/home/alice/Downloads/report.pdf",
+        state: "complete",
+        mime: "application/pdf",
+        totalBytes: 4096,
+      },
+    });
+    ext.sendJson({ type: "ping" });
+    assert.deepEqual(await ext.nextJson(), { type: "pong" });
+
+    const health = await (await fetch(`http://127.0.0.1:${srv.extPort}/healthz`)).json();
+    assert.deepEqual(health, { ok: true, connected: true });
+
+    const ver = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/json/version`)).json();
+    assert.equal(ver.Browser, "Chrome/130.0.1");
+    assert.equal(ver["User-Agent"], "Mozilla/5.0 Chrome/130.0.1");
+
+    const list = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/json/list`)).json();
+    assert.equal(list.length, 2);
+    assert.deepEqual(
+      list.map((t) => t.targetId),
+      ["tab-1", "tab-2"],
+    );
+
+    const roomsBefore = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms`)).json();
+    const defRoom = roomsBefore.rooms.find((r) => r.room === "default");
+    assert.equal(defRoom.identity.deviceId, "7F3A-92C1");
+    assert.equal(defRoom.identity.deviceName, "Utkarsh's Laptop");
+    assert.equal(defRoom.fullAccess, true);
+    assert.equal(defRoom.tabCount, 2);
+    assert.equal(defRoom.downloads.length, 1);
+    assert.equal(defRoom.downloads[0].filename, "report.pdf");
+
+    const cdp = await connectRawWs(srv.cdpPort, "/devtools/browser/relay");
+    cdp.sendJson({ id: 1, method: "Browser.getVersion" });
+    assert.equal((await cdp.nextJson()).result.product, "Chrome/130.0.1");
+
+    cdp.sendJson({ id: 2, method: "Target.attachToTarget", params: { targetId: "tab-2", flatten: true } });
+    const attached = await cdp.nextJson();
+    const tab2Session = attached.params.sessionId;
+    await cdp.nextJson();
+
+    cdp.sendJson({ id: 3, sessionId: tab2Session, method: "Runtime.evaluate", params: { expression: "2" } });
+    const cmdTab2 = await ext.nextJson();
+    assert.equal(cmdTab2.tabId, 2);
+    assert.equal(cmdTab2.targetId, "tab-2");
+    ext.sendJson({ type: "cdp_result", id: cmdTab2.id, result: { value: 2 } });
+    assert.deepEqual((await cdp.nextJson()).result, { value: 2 });
+
+    ext.sendJson({
+      type: "cdp_event",
+      tabId: 2,
+      targetId: "tab-2",
+      method: "Target.attachedToTarget",
+      params: {
+        sessionId: "oopif-1",
+        targetInfo: { targetId: "iframe-9", type: "iframe", url: "https://auth.test" },
+        waitingForDebugger: false,
+      },
+    });
+    const childEvt = await cdp.nextJson();
+    assert.equal(childEvt.method, "Target.attachedToTarget");
+    assert.equal(childEvt.params.sessionId, "oopif-1");
+
+    cdp.sendJson({ id: 4, sessionId: "oopif-1", method: "DOM.getDocument" });
+    const childCmd = await ext.nextJson();
+    assert.equal(childCmd.tabId, 2);
+    assert.equal(childCmd.childSessionId, "oopif-1");
+    ext.sendJson({ type: "cdp_result", id: childCmd.id, result: { root: {} } });
+    assert.equal((await cdp.nextJson()).sessionId, "oopif-1");
+
+    cdp.sendJson({ id: 41, method: "Target.detachFromTarget", params: { sessionId: "oopif-1" } });
+    const detachCmd = await ext.nextJson();
+    assert.equal(detachCmd.tabId, 2);
+    assert.equal(detachCmd.childSessionId, undefined);
+    assert.equal(detachCmd.params.sessionId, "oopif-1");
+    ext.sendJson({ type: "cdp_result", id: detachCmd.id, error: { code: -32000, message: "temporary" } });
+    assert.equal((await cdp.nextJson()).error.code, -32000);
+
+    cdp.sendJson({ id: 42, sessionId: "oopif-1", method: "DOM.getDocument" });
+    const stillMappedCmd = await ext.nextJson();
+    assert.equal(stillMappedCmd.childSessionId, "oopif-1");
+    ext.sendJson({ type: "cdp_result", id: stillMappedCmd.id, result: { root: {} } });
+    assert.equal((await cdp.nextJson()).sessionId, "oopif-1");
+
+    ext.sendJson({ type: "tab", tabId: 2, targetId: "tab-2", title: "Background Update", url: "https://two.test", active: false });
+    ext.sendJson({ type: "ping" });
+    await ext.nextJson();
+    const roomsNoSteal = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms`)).json();
+    assert.equal(roomsNoSteal.rooms.find((r) => r.room === "default").tab.targetId, "tab-1");
+
+    ext.sendJson({
+      type: "identity",
+      deviceId: "bad id!!",
+      deviceName: "Valid Name",
+      platform: "Chrome on Linux",
+    });
+    ext.sendJson({ type: "ping" });
+    await ext.nextJson();
+    const roomsBadId = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms`)).json();
+    assert.equal(roomsBadId.rooms.find((r) => r.room === "default").identity.deviceId, "");
+    assert.equal(roomsBadId.rooms.find((r) => r.room === "default").identity.deviceName, "Valid Name");
+
+    ext.sendJson({
+      type: "cdp_event",
+      tabId: 2,
+      targetId: "tab-2",
+      method: "Page.javascriptDialogOpening",
+      params: { message: "Confirm?" },
+    });
+    await cdp.nextJson();
+    const roomsDialog = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms`)).json();
+    const tab2State = roomsDialog.rooms.find((r) => r.room === "default").tabs.find((t) => t.targetId === "tab-2");
+    assert.equal(tab2State.dialogBlocked, true);
+
+    cdp.sendJson({ id: 5, method: "Target.createTarget", params: { url: "file:///etc/passwd" } });
+    const badCreate = await cdp.nextJson();
+    assert.match(badCreate.error.message, /only http:\/\/ and https:\/\//i);
+
+    cdp.sendJson({ id: 6, method: "Target.createTarget", params: { url: "https://three.test" } });
+    const createMsg = await ext.nextJson();
+    assert.equal(createMsg.type, "create_target");
+    assert.equal(createMsg.url, "https://three.test");
+    ext.sendJson({ type: "tab", tabId: 3, targetId: "tab-3", title: "Three", url: "https://three.test" });
+    ext.sendJson({ type: "cdp_result", id: createMsg.id, result: { targetId: "tab-3" } });
+    assert.deepEqual((await cdp.nextJson()).result, { targetId: "tab-3" });
+
+    cdp.sendJson({ id: 7, method: "Target.activateTarget", params: { targetId: "tab-3" } });
+    const activateMsg = await ext.nextJson();
+    assert.equal(activateMsg.type, "activate_target");
+    assert.equal(activateMsg.tabId, 3);
+    ext.sendJson({ type: "cdp_result", id: activateMsg.id, result: {} });
+    assert.equal((await cdp.nextJson()).id, 7);
+
+    cdp.sendJson({ id: 8, method: "Target.closeTarget", params: { targetId: "tab-3" } });
+    const closeMsg = await ext.nextJson();
+    assert.equal(closeMsg.type, "close_target");
+    assert.equal(closeMsg.tabId, 3);
+    ext.sendJson({ type: "cdp_result", id: closeMsg.id, result: { success: true } });
+    ext.sendJson({ type: "tab_removed", tabId: 3, targetId: "tab-3", reason: "Target closed" });
+    assert.deepEqual((await cdp.nextJson()).result, { success: true });
+
+    ext.sendJson({ type: "browser_info", product: "Chrome/130.0.1", userAgent: "Mozilla/5.0", protocolVersion: "1.3", fullAccess: false, capabilities: ["single-tab"] });
+    ext.sendJson({ type: "download", download: { id: 99, filename: "/tmp/secret.pdf", state: "complete" } });
+    ext.sendJson({ type: "ping" });
+    await ext.nextJson();
+    const roomsSingle = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms`)).json();
+    assert.equal(roomsSingle.rooms.find((r) => r.room === "default").downloads.length, 0);
+
+    ext.close();
+    await new Promise((r) => setTimeout(r, 30));
+    const roomsAfter = await (await fetch(`http://127.0.0.1:${srv.cdpPort}/rooms`)).json();
+    const afterDef = roomsAfter.rooms.find((r) => r.room === "default");
+    assert.equal(afterDef.connected, false);
+    assert.equal(afterDef.identity, null);
+    assert.equal(afterDef.tabCount, 0);
+    assert.equal(afterDef.downloads.length, 0);
+
+    cdp.close();
+  });
+});
