@@ -108,10 +108,42 @@ Environment variables:
 - `RELAY_EXT_PORT` (default `9223`, exposed via `cloudflared`)
 - `RELAY_CDP_PORT` (default `9222`, loopback `127.0.0.1` only)
 
+## Auto-updater (v0.3.0)
+
+Install once to enable signed, zero-effort updates:
+
+- **macOS / Linux:**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Utkarshchaudhary009/my-browser/main/scripts/install-extension.sh | bash
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  irm https://raw.githubusercontent.com/Utkarshchaudhary009/my-browser/main/scripts/install-extension.ps1 | iex
+  ```
+
+After loading the unpacked folder once in `chrome://extensions`:
+
+- Checks for new releases automatically every **6 hours**.
+- Auto-updates when idle (**on by default** — never interrupts an active shared tab).
+- Trigger a manual check/install anytime with **Update now** in **Options**.
+- Verifies release signatures and SHA-256 checksums before atomically swapping files.
+
+### One-time signing key setup (maintainers)
+
+The updater fails closed until a public key is pinned:
+
+1. Generate an RSA-2048 signing keypair:
+   ```bash
+   node scripts/generate-update-keys.mjs
+   ```
+2. Pin the printed `PINNED_UPDATE_PUBLIC_KEY_B64` value in `updater/my_browser_updater.py` and `$PinnedPublicKeyB64` in `updater/my-browser-updater.ps1`.
+3. Save the printed private key as the GitHub Actions secret `UPDATE_SIGNING_KEY` (never commit it).
+
 ## Development & releases
 
 ```bash
 node --test relay/browser-relay.test.mjs
+node --test updater/updater.test.mjs
 ```
 
-Pushing a `v*` tag (e.g. `v0.2.0`) runs [`.github/workflows/release.yml`](.github/workflows/release.yml), verifies tests/syntax, packages `my-browser-extension.zip`, and attaches it to the GitHub Release so the download link at the top of this README always serves the latest build.
+Pushing a `v*` tag (e.g. `v0.3.0`) runs [`.github/workflows/release.yml`](.github/workflows/release.yml), verifies tests/syntax, packages `my-browser-extension.zip`, generates `update.json` (signed with `UPDATE_SIGNING_KEY` when configured), and attaches both to the GitHub Release so the download link and auto-updater always serve the latest build.

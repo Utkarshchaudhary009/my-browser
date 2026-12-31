@@ -1,20 +1,22 @@
 {
   "manifest_version": 3,
   "name": "My Browser",
-  "version": "0.2.2",
+  "version": "0.3.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2Sj1UVNhAICkjFUNLOv/qkPlGTo0bZnXyAQKjnFjJ2N/XeOmX5woXEa5u9DpENtgfCsQwm7IrLjg1/dMMvDSYgU96aeXI7pvC3wVyyiAepZwd6/sudLvhy7db2e8/eUkNp+4sXyzcrMn882EmE6qDbHvJqyo0kEkrVibhj/MqHFesufmtNcXACaNKU0VvftBegL1sGeNPb3ByfChyWC5873GJlOpuFrMhKksf2VMXILj+KjgRUTj0F+K1JOk91t4G3OqhgxqcbrYKf5auMDFSvA7T3HOidq5fj6Q+zqSaHZmGHkN4x/IOM/Hy6N2NEcn1YJJrvMvKrR7STLJJceIAwIDAQAB",
   "description": "Share one tab with your remote AI runner over an authenticated outbound WebSocket relay.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
-  "permissions": ["debugger", "activeTab", "storage", "alarms"],
+  "permissions": ["debugger", "activeTab", "storage", "alarms", "nativeMessaging"],
   "host_permissions": [
     "https://tubelens-neon.vercel.app/*",
     "https://*.trycloudflare.com/*"
   ],
   "action": {
-    "default_title": "My Browser — Click to share this tab",
+    "default_title": "My Browser",
+    "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
