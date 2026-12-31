@@ -95,11 +95,25 @@ function isAttachableUrl(rawUrl, { allowEmpty = false } = {}) {
       return false;
     }
   }
-  return (
-    lower.startsWith("http://") ||
-    lower.startsWith("https://") ||
-    lower === "about:blank"
-  );
+  if (lower === "about:blank") {
+    return true;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host === "chromewebstore.google.com") {
+      return false;
+    }
+    if (host === "chrome.google.com" && parsed.pathname.startsWith("/webstore")) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isAllowedCreateUrl(rawUrl) {
@@ -1279,6 +1293,13 @@ async function handleExtensionControlMessage(msg, mySeq, sock) {
         created = await chrome.tabs.create({ url, active: !msg.background });
       }
       if (!fullAccess || mySeq !== connectSeq || activeSocket !== sock) {
+        if (mySeq === connectSeq && activeSocket === sock && !fullAccess) {
+          sendJson({
+            type: "cdp_result",
+            id: msg.id,
+            error: { code: -32000, message: "Single-tab relay mode: target control is disabled." },
+          });
+        }
         return;
       }
       if (!created || created.id === undefined) {
@@ -1289,6 +1310,13 @@ async function handleExtensionControlMessage(msg, mySeq, sock) {
         if (entry) {
           attachedTabs.delete(entry.tabId);
           await detachDebuggerSafe(entry.tabId);
+        }
+        if (mySeq === connectSeq && activeSocket === sock && !fullAccess) {
+          sendJson({
+            type: "cdp_result",
+            id: msg.id,
+            error: { code: -32000, message: "Single-tab relay mode: target control is disabled." },
+          });
         }
         return;
       }
@@ -1338,7 +1366,15 @@ async function handleExtensionControlMessage(msg, mySeq, sock) {
       syncActiveTabSummary();
       await detachDebuggerSafe(tabId);
       if (mySeq === connectSeq && activeSocket === sock) {
-        sendJson({ type: "cdp_result", id: msg.id, result: { success: true } });
+        if (!fullAccess) {
+          sendJson({
+            type: "cdp_result",
+            id: msg.id,
+            error: { code: -32000, message: "Single-tab relay mode: target control is disabled." },
+          });
+        } else {
+          sendJson({ type: "cdp_result", id: msg.id, result: { success: true } });
+        }
         sendJson({ type: "tab_removed", tabId, targetId, reason: "Target closed" });
         updateSharingBadge();
         broadcastState();
@@ -1373,13 +1409,30 @@ async function handleExtensionControlMessage(msg, mySeq, sock) {
       if (updated?.windowId !== undefined && chrome.windows?.update) {
         await chrome.windows.update(updated.windowId, { focused: true }).catch(() => {});
       }
-      if (mySeq === connectSeq && activeSocket === sock) {
-        activeTabId = known.tabId;
-        activeTargetId = known.targetId;
-        activeTabInfo = { title: known.title || "", url: known.url || "" };
-        sendJson({ type: "tab", ...known, active: true });
-        sendJson({ type: "cdp_result", id: msg.id, result: {} });
+      if (mySeq !== connectSeq || activeSocket !== sock) {
+        return;
       }
+      if (!fullAccess) {
+        sendJson({
+          type: "cdp_result",
+          id: msg.id,
+          error: { code: -32000, message: "Single-tab relay mode: target control is disabled." },
+        });
+        return;
+      }
+      if (attachedTabs.get(tabId) !== known) {
+        sendJson({
+          type: "cdp_result",
+          id: msg.id,
+          error: { code: -32000, message: "Target is no longer attached." },
+        });
+        return;
+      }
+      activeTabId = known.tabId;
+      activeTargetId = known.targetId;
+      activeTabInfo = { title: known.title || "", url: known.url || "" };
+      sendJson({ type: "tab", ...known, active: true });
+      sendJson({ type: "cdp_result", id: msg.id, result: {} });
     } catch (err) {
       if (mySeq === connectSeq && activeSocket === sock) {
         sendJson({
@@ -2029,11 +2082,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const mySeq = connectSeq;
         if (nextFullAccess) {
           const allTabs = await chrome.tabs.query({}).catch(() => []);
+          const localAttached = [];
           for (const candidate of allTabs) {
-            await attachSingleTab(candidate, mySeq);
-            if (mySeq !== connectSeq) {
+            if (!fullAccess || mySeq !== connectSeq) {
               break;
             }
+            const already = attachedTabs.has(candidate?.id);
+            const entry = await attachSingleTab(candidate, mySeq);
+            if (entry && !already) {
+              localAttached.push(entry.tabId);
+            }
+          }
+          if (!fullAccess || mySeq !== connectSeq) {
+            for (const tid of localAttached) {
+              attachedTabs.delete(tid);
+              await detachDebuggerSafe(tid);
+            }
+            syncActiveTabSummary();
+            return { ok: true, fullAccess, popupStatus: await getPopupStatus() };
           }
           syncActiveTabSummary();
           sendBrowserInfo();
