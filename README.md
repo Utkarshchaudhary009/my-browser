@@ -108,7 +108,13 @@ Environment variables:
 - `RELAY_EXT_PORT` (default `9223`, exposed via `cloudflared`)
 - `RELAY_CDP_PORT` (default `9222`, loopback `127.0.0.1` only)
 
-## Auto-updater (v0.3.0)
+## What's new in v0.4.0
+
+- **Auto-reconnect:** retries automatically with backoff if the relay or tunnel drops, and stops cleanly when you click Disconnect/Cancel.
+- **Browser identity:** persistent device/browser identity shown in the popup, options page, and relay pairing state (with inline rename).
+- **Full browser access:** optional multi-tab control with OOPIF child sessions, dialogs, and bounded download filenames (toggleable in the UI).
+
+## Auto-updater (v0.4.0)
 
 Install once to enable signed, zero-effort updates:
 
@@ -142,8 +148,7 @@ The updater pins a repository RSA-2048 public key and refuses unsigned updates (
 ## Development & releases
 
 ```bash
-node --test relay/browser-relay.test.mjs
-node --test updater/updater.test.mjs
+node --test relay/browser-relay.test.mjs extension/identity.test.mjs extension/reconnect.test.mjs extension/updater.test.mjs updater/updater.test.mjs
 ```
 
-Pushing a `v*` tag (e.g. `v0.3.0`) runs [`.github/workflows/release.yml`](.github/workflows/release.yml), verifies tests/syntax, packages `my-browser-extension.zip`, generates `update.json` (signed with `UPDATE_SIGNING_KEY`), and attaches both to the GitHub Release so the download link and auto-updater always serve the latest build.
+Pushing a `v*` tag (e.g. `v0.4.0`) runs [`.github/workflows/release.yml`](.github/workflows/release.yml), verifies tests/syntax, packages `my-browser-extension.zip`, generates `update.json` (signed with `UPDATE_SIGNING_KEY`), and attaches both to the GitHub Release so the download link and auto-updater always serve the latest build.
