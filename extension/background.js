@@ -989,7 +989,6 @@ async function detachAllTabs() {
     tabIds.push(activeTabId);
   }
   attachedTabs.clear();
-  attachingTabs.clear();
   debuggerAttached = false;
   await detachTabIds(tabIds);
 }
@@ -1023,14 +1022,18 @@ function serializeTabs() {
   }));
 }
 
+function getAttachableTabUrl(tab) {
+  const url = typeof tab?.url === "string" ? tab.url : "";
+  const pendingUrl = typeof tab?.pendingUrl === "string" ? tab.pendingUrl : "";
+  if (pendingUrl) {
+    return isAttachableUrl(pendingUrl) ? pendingUrl : "";
+  }
+  return isAttachableUrl(url) ? url : "";
+}
+
 async function attachSingleTab(tab, mySeq) {
-  const candidateUrl = tab?.url || tab?.pendingUrl || "";
-  if (
-    !tab ||
-    tab.id === undefined ||
-    !isAttachableUrl(candidateUrl) ||
-    (tab.pendingUrl && !isAttachableUrl(tab.pendingUrl))
-  ) {
+  const candidateUrl = getAttachableTabUrl(tab);
+  if (!tab || tab.id === undefined || !candidateUrl) {
     return null;
   }
   if (attachedTabs.has(tab.id)) {
@@ -1039,13 +1042,24 @@ async function attachSingleTab(tab, mySeq) {
     existing.url = candidateUrl || existing.url || "";
     return existing;
   }
-  if (attachingTabs.has(tab.id)) {
+  while (attachingTabs.has(tab.id)) {
     const inflight = await attachingTabs.get(tab.id);
-    if (inflight && mySeq === connectSeq) {
+    if (mySeq !== connectSeq) {
+      return null;
+    }
+    if (inflight) {
       inflight.title = tab.title || inflight.title || "";
       inflight.url = candidateUrl || inflight.url || "";
       return inflight;
     }
+    if (attachedTabs.has(tab.id)) {
+      const existing = attachedTabs.get(tab.id);
+      existing.title = tab.title || existing.title || "";
+      existing.url = candidateUrl || existing.url || "";
+      return existing;
+    }
+  }
+  if (mySeq !== connectSeq) {
     return null;
   }
   const attachTask = (async () => {
@@ -1175,7 +1189,6 @@ async function disconnect(reason, badge = null, { clearWant = true, allowRetry =
   latencyMs = null;
   lastPingSentAt = 0;
   attachedTabs.clear();
-  attachingTabs.clear();
   debuggerAttached = false;
   activeTabId = null;
   activeTargetId = null;
@@ -1337,7 +1350,7 @@ async function handleExtensionControlMessage(msg, mySeq, sock) {
         throw new Error("Chrome did not return a created tab.");
       }
       const entry = await attachSingleTab(
-        { ...created, url: created.url || created.pendingUrl || url },
+        { ...created, pendingUrl: created.pendingUrl || url },
         mySeq,
       );
       if (!fullAccess || mySeq !== connectSeq || activeSocket !== sock) {
@@ -1414,8 +1427,22 @@ async function handleExtensionControlMessage(msg, mySeq, sock) {
         broadcastState();
       }
     } catch (err) {
-      if (!attachedTabs.has(tabId)) {
+      let stillOpen = false;
+      if (chrome.tabs?.get) {
+        try {
+          const existingTab = await chrome.tabs.get(tabId);
+          stillOpen = Boolean(existingTab && existingTab.id !== undefined);
+        } catch {
+          stillOpen = false;
+        }
+      }
+      if (stillOpen && !attachedTabs.has(tabId)) {
         attachedTabs.set(tabId, known);
+      } else if (!stillOpen && mySeq === connectSeq && activeSocket === sock) {
+        syncActiveTabSummary();
+        sendJson({ type: "tab_removed", tabId, targetId, reason: "tab_closed" });
+        updateSharingBadge();
+        broadcastState();
       }
       if (mySeq === connectSeq && activeSocket === sock) {
         sendJson({
@@ -1561,7 +1588,6 @@ async function connectTab(tab, { isRetry = false } = {}) {
   }
 
   attachedTabs.clear();
-  attachingTabs.clear();
   if (fullAccess) {
     const allTabs = await chrome.tabs.query({}).catch(() => (tab ? [tab] : []));
     const list = Array.isArray(allTabs) && allTabs.length > 0 ? allTabs : tab ? [tab] : [];
@@ -1942,11 +1968,7 @@ chrome.tabs.onCreated?.addListener((tab) => {
   if (!fullAccess || !isAuthed || !activeSocket || !tab || tab.id === undefined) {
     return;
   }
-  const candidateUrl = tab.url || tab.pendingUrl || "";
-  if (!isAttachableUrl(candidateUrl, { allowEmpty: false })) {
-    return;
-  }
-  if (tab.pendingUrl && !isAttachableUrl(tab.pendingUrl, { allowEmpty: false })) {
+  if (!getAttachableTabUrl(tab)) {
     return;
   }
   const mySeq = connectSeq;

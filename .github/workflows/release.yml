@@ -32,6 +32,7 @@ jobs:
       - name: Resolve release version
         id: resolve
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
@@ -51,6 +52,15 @@ jobs:
                 if (a[i] !== b[i]) return a[i] > b[i] ? 1 : -1;
               }
               return 0;
+            };
+            const hasAllReleaseAssets = (tag) => {
+              try {
+                const raw = execFileSync("gh", ["release", "view", tag, "--json", "assets"], { encoding: "utf8" });
+                const names = new Set((JSON.parse(raw).assets || []).map((a) => a.name));
+                return names.has("my-browser-extension.zip") && names.has("update.json");
+              } catch {
+                return false;
+              }
             };
             const writeOut = (entries) => {
               const lines = Object.entries(entries).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
@@ -78,7 +88,7 @@ jobs:
                 console.error(`Version mismatch: manifest=${manifestVer} tag=${tagClean}`);
                 process.exit(1);
               }
-              writeOut({ should_release: "true", version: tagClean, tag: `v${tagClean}` });
+              writeOut({ should_release: "true", auto_bump: "false", version: tagClean, tag: `v${tagClean}` });
               process.exit(0);
             }
 
@@ -91,14 +101,23 @@ jobs:
               .filter((item) => item.parts !== null)
               .sort((a, b) => cmp(b.parts, a.parts));
 
+            const latest = parsedTags[0] || null;
             const manifestTag = `v${manifestVer}`;
+            const manifestIsNewer = !latest || cmp(manifestParts, latest.parts) > 0;
             const manifestTagExists = parsedTags.some((t) => t.tag === manifestTag);
-            if (!manifestTagExists) {
-              writeOut({ should_release: "true", version: manifestVer, tag: manifestTag });
+
+            if (manifestIsNewer && !manifestTagExists) {
+              writeOut({ should_release: "true", auto_bump: "false", version: manifestVer, tag: manifestTag });
               process.exit(0);
             }
 
-            const latest = parsedTags[0];
+            if (latest && !hasAllReleaseAssets(latest.tag)) {
+              const latestVer = latest.tag.replace(/^v/, "");
+              console.log(`Release ${latest.tag} is missing required assets; retrying publish.`);
+              writeOut({ should_release: "true", auto_bump: "false", version: latestVer, tag: latest.tag });
+              process.exit(0);
+            }
+
             let extChanged = true;
             if (latest) {
               try {
@@ -111,13 +130,13 @@ jobs:
 
             if (!extChanged && eventName !== "workflow_dispatch") {
               console.log(`No extension/ changes since ${latest?.tag || manifestTag}; skipping release.`);
-              writeOut({ should_release: "false", version: manifestVer, tag: latest?.tag || manifestTag });
+              writeOut({ should_release: "false", auto_bump: "false", version: manifestVer, tag: latest?.tag || manifestTag });
               process.exit(0);
             }
 
             const baseParts = latest && cmp(latest.parts, manifestParts) >= 0 ? latest.parts : manifestParts;
             const nextVer = `${baseParts[0]}.${baseParts[1]}.${baseParts[2] + 1}`;
-            writeOut({ should_release: "true", version: nextVer, tag: `v${nextVer}` });
+            writeOut({ should_release: "true", auto_bump: "true", version: nextVer, tag: `v${nextVer}` });
           '
       - name: Run tests
         if: steps.resolve.outputs.should_release == 'true'
@@ -137,6 +156,26 @@ jobs:
           python3 -m py_compile updater/my_browser_updater.py
           bash -n scripts/start-relay.sh
           bash -n scripts/install-extension.sh
+      - name: Commit auto-bumped manifest version
+        id: bump
+        if: steps.resolve.outputs.should_release == 'true' && steps.resolve.outputs.auto_bump == 'true'
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = "extension/manifest.json";
+            const manifest = JSON.parse(fs.readFileSync(path, "utf8"));
+            manifest.version = process.env.VERSION;
+            fs.writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
+          '
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add extension/manifest.json
+          git commit -m "chore(release): bump extension to ${TAG} [skip ci]"
+          git push origin HEAD:main
+          echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Package Chrome extension ZIP
         if: steps.resolve.outputs.should_release == 'true'
         env:
@@ -149,8 +188,10 @@ jobs:
             const fs = require("node:fs");
             const path = "dist/my-browser-extension/manifest.json";
             const manifest = JSON.parse(fs.readFileSync(path, "utf8"));
-            manifest.version = process.env.VERSION;
-            fs.writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
+            if (manifest.version !== process.env.VERSION) {
+              console.error(`Packaged manifest mismatch: ${manifest.version} !== ${process.env.VERSION}`);
+              process.exit(1);
+            }
           '
           (cd dist && zip -r my-browser-extension.zip my-browser-extension)
       - name: Generate signed update manifest
@@ -198,12 +239,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.resolve.outputs.tag }}
+          TARGET_SHA: ${{ steps.bump.outputs.target_sha || github.sha }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/my-browser-extension.zip dist/update.json --clobber
           else
             gh release create "$TAG" dist/my-browser-extension.zip dist/update.json \
-              --target "$GITHUB_SHA" \
+              --target "$TARGET_SHA" \
               --title "$TAG" \
               --generate-notes
           fi
