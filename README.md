@@ -20,23 +20,21 @@ Lets a remote AI agent on a runner drive **one logged-in tab** inside your real 
    node relay/browser-relay.mjs --pair
    ```
    It prints a one-time **6-digit code** (like `482-910`, expires in 2 minutes).
-4. Right-click **My Browser → Options**, type that **6-digit code** (leave default discovery URL or paste your `https://*.trycloudflare.com` relay URL), and click **Pair this browser**.
+4. Right-click **My Browser → Options**, type that **6-digit code** (leave default discovery URL or paste your `https://*.trycloudflare.com` relay URL), and click **Pair**.
    - Done — it swaps the code for a private device token and saves it in Chrome.
 
-> **Using your own TubeLens runner with `BROWSER_RELAY_TOKEN`?** Open **Advanced: manual token / custom discovery URL** inside Options, paste your `BROWSER_RELAY_TOKEN`, and click **Save**. Both modes work side by side.
+> **Using your own TubeLens runner with `BROWSER_RELAY_TOKEN`?** Open **Advanced connection settings** inside Options, paste your `BROWSER_RELAY_TOKEN`, and click **Save**. Both modes work side by side.
 
 ## 2-second daily usage
 
-1. Open the logged-in tab you want the AI to use.
-2. Click the **My Browser** icon:
-   - `...` amber = connecting
-   - `ON` green = connected and sharing **this tab only**
-   - `!` red = error (hover icon for reason)
+1. Click the **My Browser** toolbar icon to open the popup.
+2. Click **Connect browser** (full browser access, default) or toggle **Full browser access** off and click **Share this tab** for single-tab mode.
+   - Badge shows `...` amber while connecting, tab count / `ALL` / `ON` green when live, `↑` purple when an update is available, or `!` red on error.
 3. Run CDP tooling on the runner:
    ```bash
    agent-browser --cdp 9222 snapshot
    ```
-4. Click the icon again (or Chrome's **Cancel** banner) to disconnect instantly.
+4. Click **Disconnect** / **Stop sharing** in the popup (or Chrome's **Cancel** banner) to disconnect instantly.
 
 ## Multi-user rooms & TV-style pairing
 
@@ -108,13 +106,21 @@ Environment variables:
 - `RELAY_EXT_PORT` (default `9223`, exposed via `cloudflared`)
 - `RELAY_CDP_PORT` (default `9222`, loopback `127.0.0.1` only)
 
+## What's new in v0.4.1
+
+- **Popup layout fix:** fixed Chrome action popup collapsing to a thin scrollbar strip and tightened spacing so normal unpaired and live states open at `348px` cleanly without scrollbars.
+- **New extension icons:** replaced the old `16`/`48`/`128` dark/green PNGs with transparent, anti-aliased icons matching the new My Browser mascot.
+- **Reliable tab create/close:** handled `pendingUrl` on newly created tabs, deduped concurrent `chrome.debugger.attach()` calls, and prevented `tabs.onRemoved` from racing `Target.closeTarget`.
+- **Accurate update errors:** popup footer now reports `update check failed` on error instead of `up to date`, and GitHub API `403`/`429` responses show a clear rate-limit message.
+- **Automatic releases:** pushing or merging changes under `extension/` to `main` (or an unreleased `manifest.json` version) automatically tests, signs, and publishes a new GitHub Release.
+
 ## What's new in v0.4.0
 
 - **Auto-reconnect:** retries automatically with backoff if the relay or tunnel drops, and stops cleanly when you click Disconnect/Cancel.
 - **Browser identity:** persistent device/browser identity shown in the popup, options page, and relay pairing state (with inline rename).
 - **Full browser access:** optional multi-tab control with OOPIF child sessions, dialogs, and bounded download filenames (toggleable in the UI).
 
-## Auto-updater (v0.4.0)
+## Auto-updater (v0.4.1)
 
 Install once to enable signed, zero-effort updates:
 
@@ -151,4 +157,4 @@ The updater pins a repository RSA-2048 public key and refuses unsigned updates (
 node --test relay/browser-relay.test.mjs extension/identity.test.mjs extension/reconnect.test.mjs extension/updater.test.mjs updater/updater.test.mjs
 ```
 
-Pushing a `v*` tag (e.g. `v0.4.0`) runs [`.github/workflows/release.yml`](.github/workflows/release.yml), verifies tests/syntax, packages `my-browser-extension.zip`, generates `update.json` (signed with `UPDATE_SIGNING_KEY`), and attaches both to the GitHub Release so the download link and auto-updater always serve the latest build.
+Merging or pushing changes under `extension/` (or an unreleased `extension/manifest.json` version) to `main` automatically runs [`.github/workflows/release.yml`](.github/workflows/release.yml): it runs tests and syntax checks, auto-increments the patch version if the current `manifest.json` version is already released, packages `my-browser-extension.zip`, generates `update.json` (signed with `UPDATE_SIGNING_KEY`), verifies the signature against the pinned RSA-2048 public key, and publishes a new GitHub Release. Pushing a `v*` tag (e.g. `v0.4.1`) or dispatching the workflow manually also works (tag must match `manifest.json`).

@@ -19,6 +19,8 @@ function createLifecycleHarness({ initialStorage = {}, tabs = [] } = {}) {
   const clearedAlarms = [];
   const messageListeners = [];
   const detachListeners = [];
+  const createdListeners = [];
+  const removedListeners = [];
   const attached = [];
   const detached = [];
   const removedTabs = [];
@@ -58,7 +60,7 @@ function createLifecycleHarness({ initialStorage = {}, tabs = [] } = {}) {
     runtime: {
       id: "test-ext",
       lastError: null,
-      getManifest: () => ({ version: "0.3.0" }),
+      getManifest: () => ({ version: "0.4.1" }),
       reload: () => {},
       sendNativeMessage: (_h, _p, cb) => cb({ ok: true, updateAvailable: false }),
       sendMessage: async () => {},
@@ -117,8 +119,8 @@ function createLifecycleHarness({ initialStorage = {}, tabs = [] } = {}) {
         updatedTabs.push({ id, patch });
         return { id, windowId: 7 };
       },
-      onRemoved: { addListener: () => {} },
-      onCreated: { addListener: () => {} },
+      onRemoved: { addListener: (fn) => removedListeners.push(fn) },
+      onCreated: { addListener: (fn) => createdListeners.push(fn) },
       onUpdated: { addListener: () => {} },
     },
     windows: {
@@ -191,6 +193,9 @@ function createLifecycleHarness({ initialStorage = {}, tabs = [] } = {}) {
     FakeSocket,
     emitDetach: (source, reason) => detachListeners.forEach((fn) => fn(source, reason)),
     emitOnline: () => onlineListener?.(),
+    createdListeners,
+    removedListeners,
+    chrome,
     run: (code) => vm.runInContext(code, context),
   };
 }
@@ -387,5 +392,138 @@ describe("background auto-reconnect, identity, and full-access lifecycle", () =>
     const status = await h.sendMessage({ type: "get_popup_status" });
     assert.equal(status.state, "retrying");
     assert.equal(status.reconnectAttempt, 1);
+  });
+
+  it("dedupes concurrent pendingUrl attach and finishes close_target before tab_removed", async () => {
+    const h = createLifecycleHarness({
+      initialStorage: {
+        token: "0123456789abcdef0123456789abcdef",
+        fullAccess: true,
+        autoReconnect: true,
+      },
+      tabs: [{ id: 10, title: "Home", url: "https://example.com", active: true }],
+    });
+
+    const origAttach = h.chrome.debugger.attach;
+    let attachCount = 0;
+    let onCreatedStartedAttach = false;
+    const seenAttach = new Set();
+    h.chrome.debugger.attach = async (target, version) => {
+      attachCount += 1;
+      if (seenAttach.has(target.tabId)) {
+        throw new Error(`Another debugger is already attached to tab ${target.tabId}`);
+      }
+      seenAttach.add(target.tabId);
+      await new Promise((r) => setImmediate(r));
+      return origAttach(target, version);
+    };
+    h.chrome.tabs.create = async (opts) => {
+      const next = { id: 91, title: "", url: "", pendingUrl: opts.url, active: opts.active };
+      h.createdTabs.push(next);
+      const before = attachCount;
+      for (const fn of h.createdListeners) {
+        fn(next);
+      }
+      onCreatedStartedAttach = attachCount > before;
+      return next;
+    };
+    h.chrome.tabs.remove = async (id) => {
+      for (const fn of h.removedListeners) {
+        fn(id);
+      }
+      h.removedTabs.push(id);
+    };
+
+    await h.sendMessage({ type: "start_sharing" });
+    const sock = h.FakeSocket.last;
+    sock.emit("open");
+    sock.emit("message", { data: JSON.stringify({ type: "auth_ok", room: "default" }) });
+    await new Promise((r) => setImmediate(r));
+
+    const attachBeforeCreate = attachCount;
+    h.sentFrames.length = 0;
+    sock.emit("message", {
+      data: JSON.stringify({ type: "create_target", id: 11, url: "https://pending.example.com" }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const createdResult = h.sentFrames.find((f) => f.type === "cdp_result" && f.id === 11);
+    assert.equal(onCreatedStartedAttach, true, "onCreated should initiate attach for pendingUrl");
+    assert.equal(attachCount - attachBeforeCreate, 1, "onCreated and create_target must share one attach");
+    assert.equal(createdResult?.result?.targetId, "tab-91");
+
+    h.sentFrames.length = 0;
+    sock.emit("message", {
+      data: JSON.stringify({ type: "close_target", id: 12, tabId: 91, targetId: "tab-91" }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const closeResultIdx = h.sentFrames.findIndex((f) => f.type === "cdp_result" && f.id === 12);
+    const removedIdx = h.sentFrames.findIndex((f) => f.type === "tab_removed" && f.targetId === "tab-91");
+    assert.ok(closeResultIdx !== -1, "close_target should return cdp_result");
+    assert.equal(h.sentFrames[closeResultIdx].result?.success, true);
+    assert.ok(removedIdx !== -1, "close_target should emit tab_removed");
+    assert.ok(closeResultIdx < removedIdx, "cdp_result must precede tab_removed");
+  });
+
+  it("awaits in-flight attach across reconnects and does not restore externally closed tabs", async () => {
+    const h = createLifecycleHarness({
+      initialStorage: {
+        token: "0123456789abcdef0123456789abcdef",
+        fullAccess: true,
+        autoReconnect: true,
+      },
+      tabs: [{ id: 10, title: "Home", url: "https://example.com", active: true }],
+    });
+
+    let releaseFirstAttach;
+    let attachCalls = 0;
+    let detachCalls = 0;
+    const origAttach = h.chrome.debugger.attach;
+    h.chrome.debugger.attach = async (target, version) => {
+      attachCalls += 1;
+      if (attachCalls === 1) {
+        await new Promise((resolve) => {
+          releaseFirstAttach = resolve;
+        });
+      }
+      return origAttach(target, version);
+    };
+    const origDetach = h.chrome.debugger.detach;
+    h.chrome.debugger.detach = async (target) => {
+      detachCalls += 1;
+      return origDetach(target);
+    };
+
+    const start1 = h.sendMessage({ type: "start_sharing" });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(attachCalls, 1);
+
+    await h.sendMessage({ type: "stop_sharing" });
+    const start2 = h.sendMessage({ type: "start_sharing" });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(attachCalls, 1, "second connect must await first attach before retrying");
+
+    releaseFirstAttach();
+    await Promise.all([start1, start2]);
+    assert.equal(attachCalls, 2, "second connect should attach cleanly after stale attach detaches");
+    assert.equal(detachCalls, 1);
+
+    const sock = h.FakeSocket.last;
+    sock.emit("open");
+    sock.emit("message", { data: JSON.stringify({ type: "auth_ok", room: "default" }) });
+    await new Promise((r) => setImmediate(r));
+
+    h.chrome.tabs.get = async () => null;
+    h.chrome.tabs.remove = async () => {
+      throw new Error("No tab with id: 10");
+    };
+    h.sentFrames.length = 0;
+    sock.emit("message", {
+      data: JSON.stringify({ type: "close_target", id: 22, tabId: 10, targetId: "tab-10" }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      h.sentFrames.some((f) => f.type === "tab_removed" && f.targetId === "tab-10"),
+      "externally closed tab must emit tab_removed instead of being restored",
+    );
   });
 });

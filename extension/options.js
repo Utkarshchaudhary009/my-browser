@@ -77,12 +77,12 @@ function setUpdateBusy(busy) {
 
 function getManifestVersion() {
   if (!HAS_EXTENSION_RUNTIME) {
-    return "0.3.0";
+    return "0.4.1";
   }
   try {
-    return chrome.runtime.getManifest().version || "0.3.0";
+    return chrome.runtime.getManifest().version || "0.4.1";
   } catch {
-    return "0.3.0";
+    return "0.4.1";
   }
 }
 

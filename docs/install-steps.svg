@@ -1,36 +1,36 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 220" width="900" height="220" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
-  <rect width="900" height="220" rx="16" fill="#0f172a"/>
+  <rect width="900" height="220" rx="20" fill="#f3eff9"/>
 
-  <rect x="24" y="24" width="260" height="172" rx="12" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
-  <circle cx="56" cy="56" r="16" fill="#22c55e"/>
-  <text x="56" y="61" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">1</text>
-  <text x="84" y="62" font-size="16" font-weight="700" fill="#f8fafc">Download &amp; Unzip</text>
-  <text x="40" y="98" font-size="13" fill="#cbd5e1">Grab my-browser-extension.zip</text>
-  <text x="40" y="118" font-size="13" fill="#cbd5e1">from the link right above.</text>
-  <rect x="40" y="138" width="228" height="36" rx="8" fill="#0f172a" stroke="#22c55e" stroke-opacity="0.5"/>
-  <text x="154" y="161" text-anchor="middle" font-size="12" font-family="ui-monospace, SFMono-Regular, monospace" fill="#86efac">my-browser-extension/</text>
+  <rect x="24" y="24" width="260" height="172" rx="16" fill="#ffffff" stroke="#e4dcf2" stroke-width="1.5"/>
+  <circle cx="56" cy="56" r="16" fill="#6d3fd1"/>
+  <text x="56" y="61" text-anchor="middle" font-size="16" font-weight="700" fill="#ffffff">1</text>
+  <text x="84" y="62" font-size="16" font-weight="700" fill="#2a1e45">Download &amp; Unzip</text>
+  <text x="40" y="98" font-size="13" fill="#6d5f8a">Grab my-browser-extension.zip</text>
+  <text x="40" y="118" font-size="13" fill="#6d5f8a">from the link right above.</text>
+  <rect x="40" y="138" width="228" height="36" rx="10" fill="#faf7fe" stroke="#d9ccf2"/>
+  <text x="154" y="161" text-anchor="middle" font-size="12" font-family="ui-monospace, SFMono-Regular, monospace" fill="#5e33bc">my-browser-extension/</text>
 
-  <path d="M294 110 L312 110 M306 103 L313 110 L306 117" stroke="#64748b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M294 110 L312 110 M306 103 L313 110 L306 117" stroke="#9a85c9" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
 
-  <rect x="320" y="24" width="260" height="172" rx="12" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
-  <circle cx="352" cy="56" r="16" fill="#22c55e"/>
-  <text x="352" y="61" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">2</text>
-  <text x="380" y="62" font-size="16" font-weight="700" fill="#f8fafc">Load in Chrome</text>
-  <text x="336" y="98" font-size="13" fill="#cbd5e1">Turn on Developer mode, click</text>
-  <text x="336" y="118" font-size="13" fill="#cbd5e1">Load unpacked, pick the folder.</text>
-  <rect x="336" y="138" width="228" height="36" rx="8" fill="#0f172a" stroke="#475569"/>
-  <text x="450" y="161" text-anchor="middle" font-size="12" font-family="ui-monospace, SFMono-Regular, monospace" fill="#e2e8f0">chrome://extensions</text>
+  <rect x="320" y="24" width="260" height="172" rx="16" fill="#ffffff" stroke="#e4dcf2" stroke-width="1.5"/>
+  <circle cx="352" cy="56" r="16" fill="#6d3fd1"/>
+  <text x="352" y="61" text-anchor="middle" font-size="16" font-weight="700" fill="#ffffff">2</text>
+  <text x="380" y="62" font-size="16" font-weight="700" fill="#2a1e45">Load in Chrome</text>
+  <text x="336" y="98" font-size="13" fill="#6d5f8a">Turn on Developer mode, click</text>
+  <text x="336" y="118" font-size="13" fill="#6d5f8a">Load unpacked, pick the folder.</text>
+  <rect x="336" y="138" width="228" height="36" rx="10" fill="#faf7fe" stroke="#d9ccf2"/>
+  <text x="450" y="161" text-anchor="middle" font-size="12" font-family="ui-monospace, SFMono-Regular, monospace" fill="#2a1e45">chrome://extensions</text>
 
-  <path d="M590 110 L608 110 M602 103 L609 110 L602 117" stroke="#64748b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M590 110 L608 110 M602 103 L609 110 L602 117" stroke="#9a85c9" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
 
-  <rect x="616" y="24" width="260" height="172" rx="12" fill="#1e293b" stroke="#334155" stroke-width="1.5"/>
-  <circle cx="648" cy="56" r="16" fill="#22c55e"/>
-  <text x="648" y="61" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">3</text>
-  <text x="676" y="62" font-size="16" font-weight="700" fill="#f8fafc">Pair Once, Click ON</text>
-  <text x="632" y="98" font-size="13" fill="#cbd5e1">Enter your 6-digit code in</text>
-  <text x="632" y="118" font-size="13" fill="#cbd5e1">Options, then click any tab.</text>
-  <rect x="632" y="138" width="136" height="36" rx="8" fill="#0f172a" stroke="#475569"/>
-  <text x="700" y="161" text-anchor="middle" font-size="14" font-family="ui-monospace, SFMono-Regular, monospace" font-weight="700" letter-spacing="2" fill="#f8fafc">482-910</text>
-  <rect x="780" y="138" width="80" height="36" rx="8" fill="#16a34a"/>
-  <text x="820" y="161" text-anchor="middle" font-size="13" font-weight="700" fill="#ffffff">ON</text>
+  <rect x="616" y="24" width="260" height="172" rx="16" fill="#ffffff" stroke="#e4dcf2" stroke-width="1.5"/>
+  <circle cx="648" cy="56" r="16" fill="#6d3fd1"/>
+  <text x="648" y="61" text-anchor="middle" font-size="16" font-weight="700" fill="#ffffff">3</text>
+  <text x="676" y="62" font-size="16" font-weight="700" fill="#2a1e45">Pair Once, Connect</text>
+  <text x="632" y="98" font-size="13" fill="#6d5f8a">Enter your 6-digit code once,</text>
+  <text x="632" y="118" font-size="13" fill="#6d5f8a">then open the popup to connect.</text>
+  <rect x="632" y="138" width="136" height="36" rx="10" fill="#faf7fe" stroke="#d9ccf2"/>
+  <text x="700" y="161" text-anchor="middle" font-size="14" font-family="ui-monospace, SFMono-Regular, monospace" font-weight="700" letter-spacing="2" fill="#2a1e45">482-910</text>
+  <rect x="780" y="138" width="80" height="36" rx="18" fill="#d1fae5" stroke="#a7f3d0"/>
+  <text x="820" y="161" text-anchor="middle" font-size="13" font-weight="700" fill="#065f46">Live</text>
 </svg>
