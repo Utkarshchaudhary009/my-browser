@@ -18,14 +18,6 @@ Self-hosted Chrome Extension (`extension/`) to CDP WebSocket relay (`relay/brows
 - Keep `socket.on("end")` cleanup on upgraded HTTP sockets (`allowHalfOpen` leaves raw TCP disconnects open otherwise).
 - Never commit `.env` files or real tokens.
 
-## Babysit and merge
-- Use the `babysit-pr` skill with a subagent. Act only on checks/comments newer
-  than the last push; verify every bot finding against the code; fix real
-  issues; resolve false positives with a written reason.
-- Rebase when behind. Keep the PR small.
-- Merge when required checks are green and findings are resolved. Ask if the
-  gate cannot pass.
-
 ## Rules
 
 - Find the simplest solution: take the shortest path that works, not the
