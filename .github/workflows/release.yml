@@ -2,29 +2,128 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.2.0)"
-        required: true
+        description: "Release tag to publish (e.g. v0.4.1)"
+        required: false
         type: string
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-publish
+  cancel-in-progress: false
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - name: Resolve release version
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            import { appendFileSync, readFileSync } from "node:fs";
+
+            const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)$/;
+            const parse = (raw) => {
+              const m = String(raw || "").trim().match(SEMVER_RE);
+              return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+            };
+            const cmp = (a, b) => {
+              for (let i = 0; i < 3; i += 1) {
+                if (a[i] !== b[i]) return a[i] > b[i] ? 1 : -1;
+              }
+              return 0;
+            };
+            const writeOut = (entries) => {
+              const lines = Object.entries(entries).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
+              appendFileSync(process.env.GITHUB_OUTPUT, lines);
+              console.log(lines.trim());
+            };
+
+            const manifest = JSON.parse(readFileSync("extension/manifest.json", "utf8"));
+            const manifestVer = String(manifest.version || "").trim();
+            const manifestParts = parse(manifestVer);
+            if (!manifestParts) {
+              console.error(`Invalid manifest version: ${manifestVer}`);
+              process.exit(1);
+            }
+
+            const eventName = process.env.EVENT_NAME || "";
+            const refType = process.env.REF_TYPE || "";
+            const refName = process.env.REF_NAME || "";
+            const inputTag = (process.env.INPUT_TAG || "").trim();
+
+            if (refType === "tag" || (eventName === "workflow_dispatch" && inputTag)) {
+              const tag = inputTag || refName;
+              const tagClean = tag.replace(/^v/, "");
+              if (manifestVer !== tagClean) {
+                console.error(`Version mismatch: manifest=${manifestVer} tag=${tagClean}`);
+                process.exit(1);
+              }
+              writeOut({ should_release: "true", version: tagClean, tag: `v${tagClean}` });
+              process.exit(0);
+            }
+
+            const rawTags = execFileSync("git", ["tag", "-l", "v*"], { encoding: "utf8" })
+              .split(/\r?\n/)
+              .map((t) => t.trim())
+              .filter(Boolean);
+            const parsedTags = rawTags
+              .map((tag) => ({ tag, parts: parse(tag) }))
+              .filter((item) => item.parts !== null)
+              .sort((a, b) => cmp(b.parts, a.parts));
+
+            const manifestTag = `v${manifestVer}`;
+            const manifestTagExists = parsedTags.some((t) => t.tag === manifestTag);
+            if (!manifestTagExists) {
+              writeOut({ should_release: "true", version: manifestVer, tag: manifestTag });
+              process.exit(0);
+            }
+
+            const latest = parsedTags[0];
+            let extChanged = true;
+            if (latest) {
+              try {
+                execFileSync("git", ["diff", "--quiet", `${latest.tag}..HEAD`, "--", "extension/"]);
+                extChanged = false;
+              } catch (err) {
+                extChanged = err.status === 1;
+              }
+            }
+
+            if (!extChanged && eventName !== "workflow_dispatch") {
+              console.log(`No extension/ changes since ${latest?.tag || manifestTag}; skipping release.`);
+              writeOut({ should_release: "false", version: manifestVer, tag: latest?.tag || manifestTag });
+              process.exit(0);
+            }
+
+            const baseParts = latest && cmp(latest.parts, manifestParts) >= 0 ? latest.parts : manifestParts;
+            const nextVer = `${baseParts[0]}.${baseParts[1]}.${baseParts[2] + 1}`;
+            writeOut({ should_release: "true", version: nextVer, tag: `v${nextVer}` });
+          '
       - name: Run tests
+        if: steps.resolve.outputs.should_release == 'true'
         run: node --test relay/browser-relay.test.mjs extension/identity.test.mjs extension/reconnect.test.mjs extension/updater.test.mjs updater/updater.test.mjs
       - name: Validate manifest and scripts
+        if: steps.resolve.outputs.should_release == 'true'
         run: |
           node -e 'JSON.parse(require("node:fs").readFileSync("extension/manifest.json", "utf8"))'
           node --check extension/updater.js
@@ -38,31 +137,29 @@ jobs:
           python3 -m py_compile updater/my_browser_updater.py
           bash -n scripts/start-relay.sh
           bash -n scripts/install-extension.sh
-      - name: Verify tag matches manifest version
-        env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            const manifest = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
-            const tag = (process.env.TAG || "").replace(/^v/, "");
-            if (manifest.version !== tag) {
-              console.error(`Version mismatch: manifest=${manifest.version} tag=${tag}`);
-              process.exit(1);
-            }
-          '
       - name: Package Chrome extension ZIP
+        if: steps.resolve.outputs.should_release == 'true'
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
         run: |
           rm -rf dist && mkdir -p dist/my-browser-extension/icons
           cp extension/manifest.json extension/updater.js extension/identity.js extension/reconnect.js extension/background.js extension/shared.css extension/popup.html extension/popup.js extension/options.html extension/options.js dist/my-browser-extension/
           cp extension/icons/icon16.png extension/icons/icon48.png extension/icons/icon128.png dist/my-browser-extension/icons/
+          node -e '
+            const fs = require("node:fs");
+            const path = "dist/my-browser-extension/manifest.json";
+            const manifest = JSON.parse(fs.readFileSync(path, "utf8"));
+            manifest.version = process.env.VERSION;
+            fs.writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n");
+          '
           (cd dist && zip -r my-browser-extension.zip my-browser-extension)
       - name: Generate signed update manifest
+        if: steps.resolve.outputs.should_release == 'true'
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          VERSION: ${{ steps.resolve.outputs.version }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
-          VERSION="${TAG#v}"
           node scripts/sign-update.mjs \
             --version "$VERSION" \
             --zip dist/my-browser-extension.zip \
@@ -70,6 +167,7 @@ jobs:
             --out dist/update.json \
             --require-signature
       - name: Verify update manifest signature against pinned key
+        if: steps.resolve.outputs.should_release == 'true'
         run: |
           node --input-type=module -e '
             import { verify } from "node:crypto";
@@ -96,9 +194,10 @@ jobs:
             console.log("Verified dist/update.json signature against pinned RSA-2048 key");
           '
       - name: Publish GitHub Release
+        if: steps.resolve.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ steps.resolve.outputs.tag }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/my-browser-extension.zip dist/update.json --clobber

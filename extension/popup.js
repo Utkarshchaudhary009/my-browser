@@ -81,7 +81,7 @@ let currentState = {
   dismissedUpdateVersion: "",
   updateInfo: Updater.normalizeUpdateState(
     { state: "idle", helperAvailable: false, signed: false, autoUpdate: true },
-    "0.3.0",
+    "0.4.1",
   ),
 };
 let busy = false;
@@ -90,12 +90,12 @@ let retryTickTimer = null;
 
 function getManifestVersion() {
   if (!HAS_EXTENSION_RUNTIME) {
-    return "0.3.0";
+    return "0.4.1";
   }
   try {
-    return chrome.runtime.getManifest().version || "0.3.0";
+    return chrome.runtime.getManifest().version || "0.4.1";
   } catch {
-    return "0.3.0";
+    return "0.4.1";
   }
 }
 
@@ -415,7 +415,9 @@ function renderPopup(next) {
     detailsSummary.textContent =
       info.state === "available" && info.latestVersion
         ? `Version ${info.currentVersion}, update available`
-        : `Version ${info.currentVersion}, up to date`;
+        : info.state === "error"
+          ? `Version ${info.currentVersion}, update check failed`
+          : `Version ${info.currentVersion}, up to date`;
   } else {
     detailsSummary.textContent = "How pairing works";
   }

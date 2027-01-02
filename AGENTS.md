@@ -4,13 +4,13 @@ Self-hosted Chrome Extension (`extension/`) to CDP WebSocket relay (`relay/brows
 
 ## Toolchain & Commands
 - Zero npm dependencies; target Node 24+ built-ins only (`bun` is not guaranteed on runners).
-- Verify: `node --test relay/browser-relay.test.mjs`, `node --check extension/background.js`, `node --check extension/options.js`, `bash -n scripts/start-relay.sh`.
+- Verify: `node --test relay/browser-relay.test.mjs extension/identity.test.mjs extension/reconnect.test.mjs extension/updater.test.mjs updater/updater.test.mjs`, `node --check extension/background.js`, `node --check extension/popup.js`, `node --check extension/options.js`, `bash -n scripts/start-relay.sh`.
 
 ## Key Pointers
 - `relay/browser-relay.mjs` exposes `:9223` (`/ext`, `/pair/exchange`, `/healthz`) for `cloudflared` and `:9222` strictly on `127.0.0.1` for local CDP callers, `/rooms`, `/pair/create`, and `/pair/revoke`.
 - `extension/` is MV3 with minimal permissions (`debugger`, `activeTab`, `tabs`, `downloads`, `storage`, `alarms`, `nativeMessaging`); keep `host_permissions` pinned to `tubelens-neon.vercel.app` and `*.trycloudflare.com`.
 - `scripts/start-relay.sh` is the fail-open GitHub Actions launcher (supports `BROWSER_RELAY_TOKEN` or `RELAY_PAIR_MODE=1`); `Utkarshchaudhary009/tubelens` `.github/workflows/remote-t3.yml` pins a commit SHA via `MY_BROWSER_REF` (bump that SHA when changing `relay/` or `scripts/`).
-- `.github/workflows/release.yml` packages `extension/` into `my-browser-extension.zip` on `v*` tags for direct download from `README.md`.
+- `.github/workflows/release.yml` automatically tests, signs, and publishes `my-browser-extension.zip` + `update.json` on pushes/merges to `main` (when `extension/manifest.json` is unreleased or `extension/` changed, auto-bumping patch if needed) and on `v*` tags / `workflow_dispatch`.
 
 ## Hard Guardrails
 - Relay refuses to start unless `BROWSER_RELAY_TOKEN` (>=16 chars, no leading/trailing spaces) or `--pair`/`RELAY_PAIR_MODE=1` is set. Send auth tokens only in the first WebSocket frame (`{ type: "auth", token }`), never in URL query strings, logs, or the public TubeLens `my-browser` tunnel slot.

@@ -6,21 +6,16 @@
     <title>My Browser</title>
     <link rel="stylesheet" href="shared.css" />
     <style>
+      html,
       body {
+        width: 348px;
+        min-width: 348px;
         background: var(--bg-lavender);
-        min-height: 100vh;
-        display: flex;
-        align-items: center;
-        justify-content: center;
       }
       .popup-shell {
         width: 348px;
-        max-width: 100vw;
         overflow: hidden;
         background: linear-gradient(180deg, #f5f0ff 0%, #fcf7f1 100%);
-        border: 1px solid #e4dcf2;
-        border-radius: 26px;
-        box-shadow: 0 22px 46px rgba(45, 27, 84, 0.14);
       }
       .popup-shell.state-unpaired {
         background: linear-gradient(180deg, #faf5ff 0%, #fcf7f1 100%);
@@ -40,7 +35,7 @@
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        padding: 14px 18px 0;
+        padding: 10px 16px 0;
       }
       .icon-btn {
         position: relative;
@@ -68,7 +63,7 @@
         box-shadow: 0 0 0 2px #fff;
       }
       .popup-main {
-        padding: 14px 22px 20px;
+        padding: 8px 20px 14px;
         text-align: center;
       }
       .mascot-wrap {
@@ -117,11 +112,11 @@
         box-shadow: 0 2px 6px rgba(42, 30, 69, 0.12);
       }
       .state-badge-wrap {
-        margin-top: 10px;
+        margin-top: 6px;
       }
       .popup-title {
-        margin: 10px 0 0;
-        font-size: 22px;
+        margin: 6px 0 0;
+        font-size: 21px;
         font-weight: 700;
         letter-spacing: -0.02em;
       }
@@ -137,7 +132,7 @@
         font-size: 11.5px;
       }
       .update-slot {
-        margin-top: 14px;
+        margin-top: 10px;
       }
       .setup-link {
         margin-top: 8px;
@@ -160,16 +155,20 @@
         flex-shrink: 0;
       }
       .popup-cta-wrap {
-        margin-top: 16px;
+        margin-top: 12px;
       }
       .popup-status {
         margin-top: 8px;
         min-height: 0;
       }
+      .popup-status:empty {
+        display: none;
+        margin-top: 0;
+      }
       .popup-footer {
         border-top: 1px solid #e9e1f4;
         background: rgba(255, 255, 255, 0.78);
-        padding: 12px 18px;
+        padding: 10px 16px;
       }
       .details-toggle {
         width: 100%;
@@ -229,14 +228,6 @@
         margin: 10px 0 0;
         font-size: 11px;
         color: var(--ink-soft);
-      }
-      @media (max-width: 360px) {
-        .popup-shell {
-          border-radius: 0;
-          border-left: 0;
-          border-right: 0;
-          box-shadow: none;
-        }
       }
     </style>
   </head>
@@ -390,7 +381,7 @@
           <div class="details-row">
             <span>Version</span>
             <span class="details-actions">
-              <span id="detailsVersion" class="mono">0.3.0</span>
+              <span id="detailsVersion" class="mono">0.4.1</span>
               <button id="detailsCheckBtn" class="text-link" type="button">Check</button>
             </span>
           </div>
